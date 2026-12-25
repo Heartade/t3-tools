@@ -66,15 +66,27 @@ def _run(cmd: List[str]) -> str:
 
 # -- Claude -----------------------------------------------------------------
 
+# Claude Code versions differ: some print "19% used · resets Dec 25 at 5pm (Zone)",
+# others add segments and a comma: "21% used · 1h 42m of 5h · resets Dec 25, 5pm (Zone)".
 _CLAUDE_LINE = re.compile(
-    r"^Current (?P<name>session|week \((?P<scope>[^)]+)\)):\s*(?P<used>\d+(?:\.\d+)?)% used"
-    r"(?:\s*·\s*resets (?P<reset>.+?))?\s*$",
+    r"^Current (?P<name>session|week \((?P<scope>[^)]+)\)):\s*(?P<used>\d+(?:\.\d+)?)% used(?P<rest>[^\n]*)$",
     re.MULTILINE,
 )
 _CLAUDE_RESET = re.compile(
-    r"^(?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}) at )?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
-    r"(?P<half>am|pm)(?: \((?P<zone>[^)]+)\))?$"
+    r"^(?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2})(?:,| at) )?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
+    r"\s?(?P<half>am|pm)(?: \((?P<zone>[^)]+)\))?$"
 )
+# Without these two windows a reading is incomplete; replacing cached data with it
+# would silently drop Claude's main limits.
+REQUIRED_CLAUDE_WINDOWS = ("five_hour", "seven_day")
+
+
+def _claude_reset_text(rest: str) -> Optional[str]:
+    for segment in rest.split("·"):
+        segment = segment.strip()
+        if segment.startswith("resets "):
+            return segment[len("resets "):]
+    return None
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -118,13 +130,18 @@ def parse_claude_usage(text: str, now: datetime) -> List[Dict[str, Any]]:
             label, kind, minutes = f"Weekly · {scope}", "weekly", 10080
         windows.append({
             "id": window_id, "label": label, "kind": kind, "windowDurationMins": minutes,
-            "usedPercent": float(match["used"]), "resetsAt": parse_claude_reset(match["reset"], now),
+            "usedPercent": float(match["used"]),
+            "resetsAt": parse_claude_reset(_claude_reset_text(match["rest"]), now),
         })
     return windows
 
 
 def query_claude(t3_home: Path, now: datetime) -> List[Dict[str, Any]]:
-    return parse_claude_usage(_run([find_cli("claude", t3_home), "-p", "/usage"]), now)
+    windows = parse_claude_usage(_run([find_cli("claude", t3_home), "-p", "/usage"]), now)
+    found = {w["id"] for w in windows}
+    if not all(window_id in found for window_id in REQUIRED_CLAUDE_WINDOWS):
+        raise RefreshError("unexpected_output")
+    return windows
 
 
 # -- Antigravity ------------------------------------------------------------

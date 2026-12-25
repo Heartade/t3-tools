@@ -21,6 +21,17 @@ Current week (Fable): 18% used
   41%  Check which model "implementer" subagents use
 """
 
+# Claude Code 2.1.346 (seen on Windows): extra segments and "Mon D, H[am|pm]" resets.
+CLAUDE_TEXT_SEGMENTED = """You are currently using your subscription to power your Claude Code usage
+
+Current session: 21% used · 1h 42m of 5h · resets Dec 25, 5pm (Asia/Seoul)
+Current week (all models): 44% used · day 4 of 7 · resets Dec 29, 10am (Asia/Seoul)
+Current week (Fable): 18% used · resets Dec 29, 10am (Asia/Seoul)
+
+Approximate · sessions on this machine only · shares overlap
+Last 24h · 288 requests · 7 sessions
+"""
+
 
 def stale_provider(provider_id: str, stale: bool = True) -> dict:
     return {"id": provider_id, "label": provider_id, "stale": stale, "ageMinutes": 2000.0,
@@ -37,10 +48,41 @@ class TestParsers(unittest.TestCase):
             self.assertEqual((reset.month, reset.day), (12, 29))
         self.assertIsNone(windows[2]["resetsAt"])
 
+    def test_claude_segmented_format(self) -> None:
+        windows = refresh.parse_claude_usage(CLAUDE_TEXT_SEGMENTED, NOW)
+        self.assertEqual([w["id"] for w in windows], ["five_hour", "seven_day", "seven_day_fable"])
+        self.assertEqual([w["usedPercent"] for w in windows], [21.0, 44.0, 18.0])
+        resets = [cli.parse_iso_timestamp(w["resetsAt"]) for w in windows]
+        self.assertEqual([(r.month, r.day, r.hour) for r in resets], [(12, 25, 17), (12, 29, 10), (12, 29, 10)])
+        self.assertEqual(
+            refresh.parse_claude_usage(CLAUDE_TEXT_SEGMENTED.replace("\n", "\r\n"), NOW)[0]["usedPercent"], 21.0
+        )
+
+    def test_query_claude_rejects_incomplete_reading(self) -> None:
+        fable_only = "Current week (Fable): 18% used · resets Dec 29, 10am (Asia/Seoul)\n"
+        with mock.patch.object(refresh, "find_cli", return_value="claude"):
+            with mock.patch.object(refresh, "_run", return_value=fable_only):
+                with self.assertRaises(refresh.RefreshError) as ctx:
+                    refresh.query_claude(Path("unused"), NOW)
+            self.assertEqual(str(ctx.exception), "unexpected_output")
+            with mock.patch.object(refresh, "_run", return_value=CLAUDE_TEXT_SEGMENTED):
+                self.assertEqual(len(refresh.query_claude(Path("unused"), NOW)), 3)
+
+    def test_incomplete_claude_reading_keeps_cached_windows(self) -> None:
+        cached = [{"id": "five_hour", "usedPercent": 30.0}, {"id": "seven_day", "usedPercent": 40.0}]
+        providers = [{"id": "claudeAgent", "label": "Claude", "stale": True, "ageMinutes": 200.0, "windows": cached}]
+        with mock.patch.object(refresh, "find_cli", return_value="claude"), \
+                mock.patch.object(refresh, "_run", return_value="Current week (Fable): 18% used\n"):
+            cli.refresh_providers(providers, "all", Path("unused"), NOW, 90.0)
+        self.assertEqual(providers[0]["refreshError"], "unexpected_output")
+        self.assertIs(providers[0]["windows"], cached)
+        self.assertTrue(providers[0]["stale"])
+
     def test_claude_reset_rolls_over_year_and_day(self) -> None:
         now = datetime(2026, 12, 31, 23, 0, tzinfo=cli.KST)
         self.assertTrue(refresh.parse_claude_reset("Jan 2 at 3:30am", now).startswith("2027-01-0"))
         self.assertIsNotNone(refresh.parse_claude_reset("2am", now))
+        self.assertTrue(refresh.parse_claude_reset("Jan 2, 3:30am", now).startswith("2027-01-0"))
         self.assertIsNone(refresh.parse_claude_reset("soon", now))
 
     def test_antigravity(self) -> None:
