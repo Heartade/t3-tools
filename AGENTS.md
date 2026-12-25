@@ -44,7 +44,7 @@ When two or more tools need shared code, introduce `packages/<lib>/`.
 3. **Predictable exit codes**: `0` on success, `1` on runtime/operational error, `2` on invalid CLI arguments. Print concise errors to `stderr` instead of uncaught tracebacks.
 4. **Flag placement**: Accept shared global flags (e.g., `--log-dir`, `--t3-home`) both before and after subcommands so `mise run t3-tools:<tool>:<action> -- <flags>` works cleanly.
 5. **Caller working directory**: When invoked via `bin/t3-tools`, `T3_TOOLS_CALLER_CWD` holds the caller's original working directory before `mise -C <repo>`. Resolve relative user-supplied path flags against `T3_TOOLS_CALLER_CWD` when set.
-6. **External state**: Never write runtime logs, caches, or mutable user state inside this Git repository by default. Store state under the OS user data/state directory (e.g., `%LOCALAPPDATA%\t3-tools\<tool>` on Windows, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/<tool>` on POSIX), overridable via flag and env var.
+6. **External state**: Never write runtime logs, caches, or mutable user state inside this Git repository by default. Store state under the OS user data/state directory (`%LOCALAPPDATA%\t3-tools\<tool>` on Windows, `~/Library/Application Support/t3-tools/<tool>` on macOS unless `XDG_STATE_HOME` is set, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/<tool>` on Linux), overridable via flag and env var.
 7. **Privacy & safety**:
    - Strictly whitelist non-sensitive fields when reading external tool state/caches. Never read, log, print, or commit auth tokens, credentials, emails, secrets, workspace IDs, or raw auth payloads.
    - Refuse symlinks when reading untrusted files or appending logs.

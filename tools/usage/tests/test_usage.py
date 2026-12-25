@@ -328,6 +328,111 @@ class TestUsageTool(unittest.TestCase):
             self.assertFalse(payload["recorded"])
             self.assertTrue(payload["skipped"])
 
+    def test_default_state_root_macos_linux_and_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            custom_xdg = base / "xdg-state"
+            win_local = base / "localappdata"
+            host_path_cls = type(base)
+
+            with mock.patch.object(cli, "Path", host_path_cls), mock.patch.object(
+                host_path_cls, "home", return_value=fake_home
+            ):
+                # macOS default (no XDG_STATE_HOME)
+                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                    cli.os, "name", "posix"
+                ), mock.patch.object(cli.sys, "platform", "darwin"):
+                    self.assertEqual(
+                        cli.default_state_root(),
+                        fake_home / "Library" / "Application Support" / "t3-tools",
+                    )
+
+                # macOS respects absolute XDG_STATE_HOME
+                with mock.patch.dict(
+                    os.environ, {"XDG_STATE_HOME": str(custom_xdg)}, clear=True
+                ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(
+                    cli.sys, "platform", "darwin"
+                ):
+                    self.assertEqual(cli.default_state_root(), custom_xdg / "t3-tools")
+
+                # Linux default (no XDG_STATE_HOME)
+                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                    cli.os, "name", "posix"
+                ), mock.patch.object(cli.sys, "platform", "linux"):
+                    self.assertEqual(
+                        cli.default_state_root(),
+                        fake_home / ".local" / "state" / "t3-tools",
+                    )
+
+                # Relative XDG_STATE_HOME is ignored per XDG spec
+                with mock.patch.dict(
+                    os.environ, {"XDG_STATE_HOME": "relative/state"}, clear=True
+                ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(
+                    cli.sys, "platform", "linux"
+                ):
+                    self.assertEqual(
+                        cli.default_state_root(),
+                        fake_home / ".local" / "state" / "t3-tools",
+                    )
+
+                # Windows LOCALAPPDATA
+                with mock.patch.dict(
+                    os.environ, {"LOCALAPPDATA": str(win_local)}, clear=True
+                ), mock.patch.object(cli.os, "name", "nt"):
+                    self.assertEqual(cli.default_state_root(), win_local / "t3-tools")
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable permission test")
+    def test_resolve_t3_executable_posix_fallbacks_and_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            t3_home = base / "t3home"
+            t3_bin = t3_home / "bin" / "t3"
+            t3_bin.parent.mkdir(parents=True)
+            t3_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            t3_bin.chmod(0o755)
+
+            caller_dir = base / "caller"
+            rel_bin = caller_dir / "custom-t3"
+            caller_dir.mkdir(parents=True)
+            rel_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            rel_bin.chmod(0o755)
+
+            # Minimal PATH without t3: falls back to t3_home/bin/t3
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent", "T3_TOOLS_CALLER_CWD": str(caller_dir)},
+                clear=True,
+            ):
+                self.assertEqual(cli.resolve_t3_executable("t3", t3_home), str(t3_bin))
+                # Explicit unknown command name does NOT silently fall back to t3_home/bin/t3
+                self.assertIsNone(cli.resolve_t3_executable("nonexistent-cli", t3_home))
+                # Explicit relative path resolves against T3_TOOLS_CALLER_CWD
+                self.assertEqual(cli.resolve_t3_executable("./custom-t3", t3_home), str(rel_bin))
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_append_snapshot_refuses_symlinked_parent_or_dangling_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log_dir = base / "logs"
+            outside = base / "outside"
+            log_dir.mkdir()
+            outside.mkdir()
+
+            # Symlinked year directory
+            (log_dir / "2026").symlink_to(outside)
+            snap = {"recordedAt": "2026-12-25T12:00:00+09:00", "providers": []}
+            with self.assertRaises(ValueError):
+                cli.append_snapshot(log_dir, snap)
+
+            # Dangling symlink at target file path
+            (log_dir / "2026").unlink()
+            target_dir = log_dir / "2026" / "12"
+            target_dir.mkdir(parents=True)
+            (target_dir / "2026-12-25.jsonl").symlink_to(outside / "dangling.jsonl")
+            with self.assertRaises(ValueError):
+                cli.append_snapshot(log_dir, snap)
+
 
 if __name__ == "__main__":
     unittest.main()

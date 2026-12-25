@@ -2,7 +2,7 @@
 # Optionally installs t3-tools launcher symlink, Agent Skills symlinks, and/or global mise task includes.
 set -eu
 
-REPO_ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
 BIN_DIR="${HOME}/.local/bin"
 SKILLS_DIR=""
 MISE_CONFIG="${XDG_CONFIG_HOME:-${HOME}/.config}/mise/config.toml"
@@ -21,12 +21,39 @@ while [ "$#" -gt 0 ]; do
     --all) DO_BIN=1; DO_SKILLS=1; DO_MISE=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    --bin-dir) BIN_DIR="$2"; shift ;;
-    --skills-dir) SKILLS_DIR="$2"; shift ;;
+    --bin-dir)
+      if [ "$#" -lt 2 ]; then
+        printf "Option --bin-dir requires a directory argument.\n" >&2
+        exit 2
+      fi
+      BIN_DIR="$2"
+      shift
+      ;;
+    --skills-dir)
+      if [ "$#" -lt 2 ]; then
+        printf "Option --skills-dir requires a directory argument.\n" >&2
+        exit 2
+      fi
+      if [ -z "$SKILLS_DIR" ]; then
+        SKILLS_DIR="$2"
+      else
+        SKILLS_DIR="${SKILLS_DIR}
+$2"
+      fi
+      shift
+      ;;
+    --mise-config)
+      if [ "$#" -lt 2 ]; then
+        printf "Option --mise-config requires a file path argument.\n" >&2
+        exit 2
+      fi
+      MISE_CONFIG="$2"
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
 Usage: install.sh [--bin] [--skills] [--mise-global] [--all] [--uninstall] [--dry-run]
-                  [--bin-dir DIR] [--skills-dir DIR]
+                  [--bin-dir DIR] [--skills-dir DIR]... [--mise-config FILE]
 EOF
       exit 0
       ;;
@@ -39,7 +66,7 @@ EOF
 done
 
 if [ "$DO_BIN" -eq 0 ] && [ "$DO_SKILLS" -eq 0 ] && [ "$DO_MISE" -eq 0 ]; then
-  printf "Nothing selected. Pass --bin, --skills, --mise-global, or --all (add --dry-run to preview).\n"
+  printf "Nothing selected. Pass --bin, --skills, --mise-global, or --all (add --dry-run to preview, --uninstall to remove).\n"
   exit 0
 fi
 
@@ -51,20 +78,38 @@ log() {
   fi
 }
 
+check_bin_on_path() {
+  dir_norm="${1%/}"
+  case ":${PATH:-}:" in
+    *":${dir_norm}:"*|*":${dir_norm}/:"*) ;;
+    *)
+      printf "Warning: %s is not currently on PATH. Add it to your shell profile to run 't3-tools' globally.\n" "$1" >&2
+      ;;
+  esac
+}
+
 if [ "$DO_BIN" -eq 1 ]; then
-  TARGET="$BIN_DIR/t3-tools"
+  TARGET="${BIN_DIR%/}/t3-tools"
   if [ "$UNINSTALL" -eq 1 ]; then
-    if [ -L "$TARGET" ] || [ -f "$TARGET" ]; then
+    if [ -L "$TARGET" ]; then
       log "Remove $TARGET"
       [ "$DRY_RUN" -eq 1 ] || rm -f "$TARGET"
+    elif [ -e "$TARGET" ]; then
+      printf "Warning: skipping non-symlink target %s\n" "$TARGET" >&2
     fi
   else
+    if [ -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
+      printf "Error: refusing to overwrite existing non-symlink file: %s\n" "$TARGET" >&2
+      exit 1
+    fi
     log "Link $TARGET -> $REPO_ROOT/bin/t3-tools"
     if [ "$DRY_RUN" -eq 0 ]; then
       mkdir -p "$BIN_DIR"
       chmod +x "$REPO_ROOT/bin/t3-tools"
-      ln -sfn "$REPO_ROOT/bin/t3-tools" "$TARGET"
+      rm -f "$TARGET"
+      ln -s "$REPO_ROOT/bin/t3-tools" "$TARGET"
     fi
+    check_bin_on_path "$BIN_DIR"
   fi
 fi
 
@@ -84,18 +129,26 @@ ${cand}"
     [ -n "$dest_root" ] || continue
     for skill_path in "$REPO_ROOT"/skills/*; do
       [ -d "$skill_path" ] || continue
-      skill_name="$(basename "$skill_path")"
-      link_path="$dest_root/$skill_name"
+      [ -f "$skill_path/SKILL.md" ] || continue
+      skill_name="$(basename -- "$skill_path")"
+      link_path="${dest_root%/}/$skill_name"
       if [ "$UNINSTALL" -eq 1 ]; then
         if [ -L "$link_path" ]; then
           log "Remove skill link $link_path"
           [ "$DRY_RUN" -eq 1 ] || rm -f "$link_path"
+        elif [ -e "$link_path" ]; then
+          printf "Warning: skipping non-symlink path %s\n" "$link_path" >&2
         fi
       else
+        if [ -e "$link_path" ] && [ ! -L "$link_path" ]; then
+          printf "Error: refusing to overwrite existing non-symlink path: %s\n" "$link_path" >&2
+          exit 1
+        fi
         log "Link skill $skill_name: $link_path -> $skill_path"
         if [ "$DRY_RUN" -eq 0 ]; then
           mkdir -p "$dest_root"
-          ln -sfn "$skill_path" "$link_path"
+          rm -f "$link_path"
+          ln -s "$skill_path" "$link_path"
         fi
       fi
     done
@@ -106,21 +159,88 @@ if [ "$DO_MISE" -eq 1 ]; then
   GLOB_PATH="$REPO_ROOT/tools/*/mise.tasks.toml"
   ENTRY="  \"$GLOB_PATH\", # t3-tools-managed"
   if [ "$UNINSTALL" -eq 1 ]; then
-    if [ -f "$MISE_CONFIG" ]; then
+    if [ -f "$MISE_CONFIG" ] && grep -Fq '# t3-tools-managed' "$MISE_CONFIG"; then
       log "Remove t3-tools include from $MISE_CONFIG"
       if [ "$DRY_RUN" -eq 0 ]; then
-        grep -v '# t3-tools-managed' "$MISE_CONFIG" > "${MISE_CONFIG}.tmp" || true
-        mv "${MISE_CONFIG}.tmp" "$MISE_CONFIG"
+        TMP_FILE="${MISE_CONFIG}.tmp.$$"
+        grep -v '# t3-tools-managed' "$MISE_CONFIG" > "$TMP_FILE" || true
+        mv "$TMP_FILE" "$MISE_CONFIG"
       fi
     fi
   else
-    log "Include '$GLOB_PATH' in $MISE_CONFIG"
-    if [ "$DRY_RUN" -eq 0 ]; then
-      mkdir -p "$(dirname "$MISE_CONFIG")"
-      if [ ! -f "$MISE_CONFIG" ]; then
-        printf '[task_config]\nincludes = [\n%s\n]\n' "$ENTRY" > "$MISE_CONFIG"
-      elif ! grep -Fq "$GLOB_PATH" "$MISE_CONFIG"; then
-        printf '\n[task_config]\nincludes = [\n%s\n]\n' "$ENTRY" >> "$MISE_CONFIG"
+    if [ -f "$MISE_CONFIG" ] && grep -Fq "$GLOB_PATH" "$MISE_CONFIG"; then
+      log "Already present in $MISE_CONFIG"
+    else
+      log "Include '$GLOB_PATH' in $MISE_CONFIG"
+      if [ "$DRY_RUN" -eq 0 ]; then
+        mkdir -p "$(dirname -- "$MISE_CONFIG")"
+        if [ ! -f "$MISE_CONFIG" ]; then
+          printf '[task_config]\nincludes = [\n%s\n]\n' "$ENTRY" > "$MISE_CONFIG"
+        else
+          TMP_FILE="${MISE_CONFIG}.tmp.$$"
+          awk -v entry="$ENTRY" '
+            BEGIN { in_tc = 0; inserted = 0; seen_tc = 0 }
+            /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/ {
+              if (in_tc && !inserted) {
+                print "includes = ["
+                print entry
+                print "]"
+                inserted = 1
+              }
+              hdr = $0
+              sub(/^[[:space:]]*/, "", hdr)
+              sub(/[[:space:]]*(#.*)?$/, "", hdr)
+              if (hdr == "[task_config]") {
+                in_tc = 1
+                seen_tc = 1
+              } else {
+                in_tc = 0
+              }
+              print $0
+              next
+            }
+            in_tc && !inserted && /^[[:space:]]*includes[[:space:]]*=[[:space:]]*\[/ {
+              line = $0
+              open_pos = index(line, "[")
+              rest = substr(line, open_pos + 1)
+              close_pos = index(rest, "]")
+              if (close_pos > 0) {
+                before = substr(line, 1, open_pos)
+                inner = substr(rest, 1, close_pos - 1)
+                after = substr(rest, close_pos + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", inner)
+                print before
+                print entry
+                if (inner != "") {
+                  print "  " inner
+                }
+                print "]" after
+              } else {
+                print line
+                print entry
+              }
+              inserted = 1
+              next
+            }
+            { print $0 }
+            END {
+              if (!inserted) {
+                if (in_tc) {
+                  print "includes = ["
+                  print entry
+                  print "]"
+                } else if (!seen_tc) {
+                  print ""
+                  print "[task_config]"
+                  print "includes = ["
+                  print entry
+                  print "]"
+                }
+              }
+            }
+          ' "$MISE_CONFIG" > "$TMP_FILE"
+          mv "$TMP_FILE" "$MISE_CONFIG"
+        fi
       fi
     fi
   fi

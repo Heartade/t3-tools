@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Dict, List, Tuple
@@ -133,10 +134,33 @@ def run_tool_tests() -> List[str]:
     return errors
 
 
+def validate_posix_scripts() -> List[str]:
+    errors: List[str] = []
+    posix_scripts = [ROOT / "bin" / "t3-tools", ROOT / "scripts" / "install.sh"]
+    sh_exe = shutil.which("sh") if os.name != "nt" else None
+    for script in posix_scripts:
+        if not script.is_file():
+            errors.append(f"{script.relative_to(ROOT)}: missing POSIX script")
+            continue
+        raw = script.read_bytes()
+        if b"\r\n" in raw:
+            errors.append(f"{script.relative_to(ROOT)}: contains CRLF line endings (must be LF)")
+        if os.name != "nt":
+            if not os.access(script, os.X_OK):
+                errors.append(f"{script.relative_to(ROOT)}: missing executable bit (+x)")
+            if sh_exe:
+                proc = subprocess.run([sh_exe, "-n", str(script)], capture_output=True, text=True)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip()
+                    errors.append(f"{script.relative_to(ROOT)}: sh -n failed: {detail}")
+    return errors
+
+
 def main() -> int:
     errors: List[str] = []
     errors.extend(validate_skills())
     errors.extend(validate_tool_tasks())
+    errors.extend(validate_posix_scripts())
     errors.extend(run_tool_tests())
 
     if errors:
@@ -145,7 +169,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("\nValidation OK: skills, mise task namespaces, and tool tests passed.")
+    print("\nValidation OK: skills, mise task namespaces, POSIX scripts, and tool tests passed.")
     return 0
 
 

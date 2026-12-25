@@ -87,11 +87,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallBin -Inst
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallMiseGlobal
 ```
 
-POSIX counterpart:
+POSIX counterpart (macOS / Linux):
 
 ```sh
+# Preview what would be installed
 ./scripts/install.sh --bin --skills --dry-run
+
+# Symlink `t3-tools` into ~/.local/bin and link skills
 ./scripts/install.sh --bin --skills
+
+# Optional: also include t3-tools tasks in ~/.config/mise/config.toml
+./scripts/install.sh --mise-global
 ```
+
+If `~/.local/bin` is not yet on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (e.g., `~/.zshrc` or `~/.bashrc`).
 
 > Note: Installing only creates thin shims/symlinks pointing back to this repository, so `git pull` updates all tools and skills immediately.

@@ -6,19 +6,42 @@ if [ -n "${T3_TOOLS_ROOT:-}" ]; then
   REPO_ROOT="$T3_TOOLS_ROOT"
 else
   SCRIPT_PATH="$0"
+  case "$SCRIPT_PATH" in
+    */*) ;;
+    *)
+      RESOLVED="$(command -v -- "$SCRIPT_PATH" 2>/dev/null || true)"
+      if [ -n "$RESOLVED" ]; then
+        SCRIPT_PATH="$RESOLVED"
+      fi
+      ;;
+  esac
   if command -v readlink >/dev/null 2>&1; then
     while [ -L "$SCRIPT_PATH" ]; do
       LINK_TARGET="$(readlink "$SCRIPT_PATH")"
       case "$LINK_TARGET" in
         /*) SCRIPT_PATH="$LINK_TARGET" ;;
-        *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK_TARGET" ;;
+        *) SCRIPT_PATH="$(dirname -- "$SCRIPT_PATH")/$LINK_TARGET" ;;
       esac
     done
   fi
-  REPO_ROOT="$(CDPATH= cd -- "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+  REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd -P)"
 fi
 
-if ! command -v mise >/dev/null 2>&1; then
+MISE_BIN=""
+if command -v mise >/dev/null 2>&1; then
+  MISE_BIN="$(command -v mise)"
+else
+  for cand in "${HOME:-}/.local/bin/mise" "/opt/homebrew/bin/mise" "/usr/local/bin/mise"; do
+    if [ -x "$cand" ]; then
+      MISE_BIN="$cand"
+      PATH="$(dirname -- "$cand"):${PATH:-}"
+      export PATH
+      break
+    fi
+  done
+fi
+
+if [ -z "$MISE_BIN" ]; then
   printf "t3-tools: 'mise' is required on PATH (https://mise.jdx.dev/).\n" >&2
   exit 127
 fi
@@ -46,7 +69,7 @@ Examples:
 
 Available tasks:
 EOF
-  exec mise -C "$REPO_ROOT" tasks ls --no-header
+  exec "$MISE_BIN" -C "$REPO_ROOT" tasks ls --no-header
 }
 
 if [ "$#" -eq 0 ]; then
@@ -58,7 +81,7 @@ case "$1" in
     show_help
     ;;
   list)
-    exec mise -C "$REPO_ROOT" run t3-tools:list
+    exec "$MISE_BIN" -C "$REPO_ROOT" run t3-tools:list
     ;;
   run)
     if [ "$#" -lt 2 ]; then
@@ -71,9 +94,9 @@ case "$1" in
       shift
     fi
     if [ "$#" -gt 0 ]; then
-      exec mise -C "$REPO_ROOT" run "$TASK" -- "$@"
+      exec "$MISE_BIN" -C "$REPO_ROOT" run "$TASK" -- "$@"
     fi
-    exec mise -C "$REPO_ROOT" run "$TASK"
+    exec "$MISE_BIN" -C "$REPO_ROOT" run "$TASK"
     ;;
   t3-tools:*)
     TASK="$1"
@@ -82,13 +105,13 @@ case "$1" in
       shift
     fi
     if [ "$#" -gt 0 ]; then
-      exec mise -C "$REPO_ROOT" run "$TASK" -- "$@"
+      exec "$MISE_BIN" -C "$REPO_ROOT" run "$TASK" -- "$@"
     fi
-    exec mise -C "$REPO_ROOT" run "$TASK"
+    exec "$MISE_BIN" -C "$REPO_ROOT" run "$TASK"
     ;;
 esac
 
-TASKS_LIST="$(mise -C "$REPO_ROOT" tasks ls --name-only)"
+TASKS_LIST="$("$MISE_BIN" -C "$REPO_ROOT" tasks ls --name-only)"
 
 task_exists() {
   printf '%s\n' "$TASKS_LIST" | grep -Fx -- "$1" >/dev/null 2>&1
@@ -107,9 +130,9 @@ case "$A" in
       shift
       if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
       if [ "$#" -gt 0 ]; then
-        exec mise -C "$REPO_ROOT" run "$CANDIDATE" -- "$@"
+        exec "$MISE_BIN" -C "$REPO_ROOT" run "$CANDIDATE" -- "$@"
       fi
-      exec mise -C "$REPO_ROOT" run "$CANDIDATE"
+      exec "$MISE_BIN" -C "$REPO_ROOT" run "$CANDIDATE"
     fi
     ;;
 esac
@@ -118,27 +141,27 @@ if [ "$#" -ge 3 ] && [ "${B#-}" = "$B" ] && [ "${C#-}" = "$C" ] && task_exists "
   shift 3
   if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
   if [ "$#" -gt 0 ]; then
-    exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B:$C" -- "$@"
+    exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A:$B:$C" -- "$@"
   fi
-  exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B:$C"
+  exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A:$B:$C"
 fi
 
 if [ "$#" -ge 2 ] && [ "${B#-}" = "$B" ] && task_exists "t3-tools:$A:$B"; then
   shift 2
   if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
   if [ "$#" -gt 0 ]; then
-    exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B" -- "$@"
+    exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A:$B" -- "$@"
   fi
-  exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B"
+  exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A:$B"
 fi
 
 if task_exists "t3-tools:$A"; then
   shift
   if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
   if [ "$#" -gt 0 ]; then
-    exec mise -C "$REPO_ROOT" run "t3-tools:$A" -- "$@"
+    exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A" -- "$@"
   fi
-  exec mise -C "$REPO_ROOT" run "t3-tools:$A"
+  exec "$MISE_BIN" -C "$REPO_ROOT" run "t3-tools:$A"
 fi
 
 printf "t3-tools: unknown command '%s'. Run 't3-tools list' to see available tasks.\n" "$A" >&2

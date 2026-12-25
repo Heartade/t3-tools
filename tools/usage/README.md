@@ -45,7 +45,7 @@ Resolution order:
 
 ## Data Source & Cache Freshness Caveats
 
-- **CLI vs. local cache (`--source auto`)**: First attempts `t3 usage limits` (using `T3_CLI` or `t3` on `PATH`). When the installed T3 Code CLI (e.g. `v0.1.16`) does not yet support `usage limits`, it automatically falls back to reading `%T3CODE_HOME%\caches\*.json` (`antigravity.json`, `claudeAgent.json`, `codex.json`, etc.), ignoring non-provider caches (`codex-local-probe.json`, `acp-*.json`).
+- **CLI vs. local cache (`--source auto`)**: First attempts `t3 usage limits` (using `T3_CLI` / `--t3-cmd`, `t3` on `PATH`, or standard T3 CLI locations such as `$T3CODE_HOME/bin/t3`, `~/.t3/bin/t3`, and `~/.local/bin/t3`). When the installed T3 Code CLI (e.g. `v0.1.16`) does not yet support `usage limits`, it automatically falls back to reading `T3CODE_HOME/caches/*.json` (default `~/.t3/caches/*.json`: `antigravity.json`, `claudeAgent.json`, `codex.json`, etc.), ignoring non-provider caches (`codex-local-probe.json`, `acp-*.json`).
 - **Unattended cache freshness**: Neither `t3 usage limits` nor reading local cache triggers a remote provider poll. In T3 Code v0.1.16, periodic refresh (`ManagedServerProvider.refreshOnInterval`) requires `BackgroundPolicy.shouldRunScopeWork({ type: "provider-status" })` (host not power-constrained + an active client lease) or active agent turns (Antigravity throttled to 5 minutes).
 - **Staleness tracking**: Every snapshot records `recordedAt`, `checkedAt`, `ageMinutes`, `stale` (default threshold: 90 minutes, `--stale-minutes`), and `unchangedFromPrevious`. Summary calculations compute `estimatedConsumedPercent` and `resetCount` from distinct `checkedAt` samples only so repeated stale cache reads are never double-counted.
 
@@ -56,7 +56,21 @@ Resolution order:
 - **Window**: `--window diary` (default) aggregates `target 06:00 – next day 06:00 KST`; `--window day` aggregates `00:00 – 24:00 KST`.
 - **Hourly table**: Pass `--hourly` to include an hourly breakdown table (`*` marks stale cache snapshots).
 
-## Hourly Scheduling (Windows Task Scheduler)
+## Hourly Scheduling (Optional)
+
+### macOS (`launchd`)
+
+After installing `t3-tools` via `./scripts/install.sh --bin`, you can create a user LaunchAgent (e.g. `~/Library/LaunchAgents/local.t3-tools.usage-record.plist`) invoking `$HOME/.local/bin/t3-tools usage record` with `<key>StartInterval</key><integer>3600</integer>`.
+
+### Linux (`cron` or `systemd --user`)
+
+Example `crontab -e` entry (runs at minute 0 every hour):
+
+```cron
+0 * * * * $HOME/.local/bin/t3-tools usage record >/dev/null 2>&1
+```
+
+### Windows (Task Scheduler)
 
 Using `t3-tools` (after running `scripts/install.ps1 -InstallBin`):
 
@@ -69,7 +83,7 @@ Register-ScheduledTask -TaskName "T3Tools-UsageRecord" -Action $action -Trigger 
 Or directly via `mise` without installing `bin/`:
 
 ```powershell
-$action = New-ScheduledTaskAction -Execute "mise" -Argument "-C C:\Users\Soohan\git\personal\t3-tools run t3-tools:usage:record"
+$action = New-ScheduledTaskAction -Execute "mise" -Argument "-C <path-to-t3-tools> run t3-tools:usage:record"
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddHours((Get-Date).Hour + 1) -RepetitionInterval (New-TimeSpan -Hours 1)
 Register-ScheduledTask -TaskName "T3Tools-UsageRecord" -Action $action -Trigger $trigger -Description "Record T3 Code subscription usage limits hourly"
 ```

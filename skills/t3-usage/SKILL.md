@@ -29,10 +29,10 @@ mise run t3-tools:usage:summary -- --hourly
 
 - **`show`** — Read-only current snapshot.
   - `--format markdown|json` (prefer `--format json` when programmatically inspecting values)
-  - `--source auto|cli|cache` (default `auto`: tries `t3 usage limits`, falls back to `%T3CODE_HOME%/caches/*.json`)
+  - `--source auto|cli|cache` (default `auto`: tries `t3 usage limits`, falls back to `T3CODE_HOME/caches/*.json`, default `~/.t3/caches/*.json`)
   - `--stale-minutes <N>` (default `90`)
   - `--include-disabled`
-- **`record`** — Appends one JSONL snapshot to the local user state directory outside Git (`%LOCALAPPDATA%\t3-tools\usage` on Windows, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/usage` on Linux, overridable via `--log-dir` or `T3_TOOLS_USAGE_LOG_DIR`).
+- **`record`** — Appends one JSONL snapshot to the local user state directory outside Git (`%LOCALAPPDATA%\t3-tools\usage` on Windows, `~/Library/Application Support/t3-tools/usage` on macOS unless `XDG_STATE_HOME` is set, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/usage` on Linux; overridable via `--log-dir` or `T3_TOOLS_USAGE_LOG_DIR`).
   - `--skip-if-unchanged` — Skip writing if all providers have the same `checkedAt` as the previous snapshot
   - `--dry-run` — Print the snapshot JSON without writing
   - `--format text|json`
@@ -45,5 +45,5 @@ mise run t3-tools:usage:summary -- --hourly
 ## Operational Rules & Caveats
 
 1. **Cache freshness**: Neither `t3 usage limits` nor reading local cache triggers a remote provider API poll. When T3 Code has been closed or idle without an active client lease, `checkedAt` may lag behind `recordedAt`. Always inspect `stale`, `ageMinutes`, and `lastCheckedAt` before concluding usage did not change.
-2. **Privacy**: The tool strictly whitelists non-sensitive fields and never reads or prints auth tokens, emails, credentials, or workspace IDs. Do not manually read raw `%T3CODE_HOME%/caches/*.json` files to bypass the tool.
+2. **Privacy**: The tool strictly whitelists non-sensitive fields and never reads or prints auth tokens, emails, credentials, or workspace IDs. Do not manually read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) files to bypass the tool.
 3. **Never auto-edit diary files**: `summary` prints Markdown to `stdout` only; only insert it into a diary if the user explicitly asks to edit that file.

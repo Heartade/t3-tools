@@ -2,9 +2,10 @@
 
 Collects strictly non-sensitive usage-limit snapshots from T3 Code (via
 ``t3 usage limits`` when available, falling back to T3 Code's local provider
-cache JSON files under ``%T3CODE_HOME%/caches``), stores append-only hourly
-JSONL logs partitioned by KST date in a local user state directory outside Git,
-and prints a daily Markdown or JSON summary compatible with ``agent-diary``.
+cache JSON files under ``T3CODE_HOME/caches``, defaulting to ``~/.t3/caches``),
+stores append-only hourly JSONL logs partitioned by KST date in a local user
+state directory outside Git, and prints a daily Markdown or JSON summary
+compatible with ``agent-diary``.
 
 This tool never modifies diary files and never reads, logs, or prints auth
 tokens, credentials, emails, workspace IDs, or raw authentication payloads.
@@ -25,7 +26,7 @@ DEFAULT_STALE_MINUTES = 90.0
 KST = timezone(timedelta(hours=9), name="KST")
 WEEKDAYS = "월화수목금토일"
 
-# Cache files in %T3CODE_HOME%/caches that are never provider usage snapshots.
+# Cache files in T3CODE_HOME/caches (default ~/.t3/caches) that are never provider usage snapshots.
 IGNORED_CACHE_FILES = {"codex-local-probe.json"}
 IGNORED_CACHE_PREFIXES = ("acp-",)
 
@@ -42,7 +43,9 @@ def default_state_root() -> Path:
         return Path.home() / "AppData" / "Local" / "t3-tools"
     xdg_state = os.environ.get("XDG_STATE_HOME")
     if xdg_state:
-        return Path(xdg_state).expanduser() / "t3-tools"
+        xdg_path = Path(xdg_state).expanduser()
+        if xdg_path.is_absolute():
+            return xdg_path / "t3-tools"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "t3-tools"
     return Path.home() / ".local" / "state" / "t3-tools"
@@ -315,6 +318,66 @@ def extract_cli_provider_items(payload: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def resolve_t3_executable(t3_cmd: str, t3_home: Optional[Path] = None) -> Optional[str]:
+    """Resolve the T3 CLI executable across PATH and standard per-OS install locations."""
+    if not t3_cmd:
+        return None
+
+    has_sep = (
+        "/" in t3_cmd
+        or os.sep in t3_cmd
+        or (os.altsep is not None and os.altsep in t3_cmd)
+        or t3_cmd.startswith("~")
+    )
+    if has_sep:
+        candidate = resolve_user_path(t3_cmd)
+        return shutil.which(str(candidate))
+
+    found = shutil.which(t3_cmd)
+    if found is not None:
+        return found
+
+    default_names = {"t3", "t3.exe", "t3.cmd", "t3.bat"} if os.name == "nt" else {"t3"}
+    if t3_cmd.lower() not in default_names:
+        return None
+
+    candidates: List[Path] = []
+    cli_path_env = os.environ.get("T3CODE_CLI_PATH")
+    if cli_path_env:
+        candidates.append(Path(cli_path_env).expanduser())
+
+    home_dirs: List[Path] = []
+    if t3_home is not None:
+        home_dirs.append(t3_home)
+    default_home = Path.home() / ".t3"
+    if default_home not in home_dirs:
+        home_dirs.append(default_home)
+
+    if os.name == "nt":
+        for base in home_dirs:
+            for name in ("t3.cmd", "t3.exe", "t3.bat"):
+                candidates.append(base / "bin" / name)
+        local_bin = Path.home() / ".local" / "bin"
+        for name in ("t3.cmd", "t3.exe", "t3.bat"):
+            candidates.append(local_bin / name)
+    else:
+        for base in home_dirs:
+            candidates.append(base / "bin" / "t3")
+        candidates.extend(
+            [
+                Path.home() / ".local" / "bin" / "t3",
+                Path("/opt/homebrew/bin/t3"),
+                Path("/usr/local/bin/t3"),
+            ]
+        )
+
+    for cand in candidates:
+        resolved = shutil.which(str(cand))
+        if resolved is not None:
+            return resolved
+    return None
+
+
 def collect_from_cli(
     t3_cmd: str,
     t3_home: Optional[Path],
@@ -324,7 +387,7 @@ def collect_from_cli(
     include_disabled: bool,
     timeout_seconds: int = 15,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    exe = shutil.which(t3_cmd)
+    exe = resolve_t3_executable(t3_cmd, t3_home)
     if exe is None:
         return None, "cli_not_found"
 
@@ -522,8 +585,10 @@ def append_snapshot(log_dir: Path, snapshot: Dict[str, Any]) -> Path:
         raise ValueError(f"Refusing to write to symlinked log directory: {log_dir}")
     recorded_dt = parse_iso_timestamp(snapshot.get("recordedAt")) or datetime.now(KST)
     target = log_file_for_date(log_dir, recorded_dt.date())
+    if not no_symlink(target, log_dir):
+        raise ValueError(f"Refusing to append through symlinked log path: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() and not no_symlink(target, log_dir):
+    if not no_symlink(target, log_dir):
         raise ValueError(f"Refusing to append to symlinked log file: {target}")
     line = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
     with target.open("a", encoding="utf-8", newline="\n") as handle:
