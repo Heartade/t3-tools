@@ -1,0 +1,379 @@
+"""Unit tests for t3_route."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from t3_route import cli
+
+NOW = "2026-12-25T12:00:00+09:00"
+
+
+def usage_snapshot() -> dict:
+    return {
+        "schemaVersion": 1,
+        "recordedAt": NOW,
+        "source": "cache",
+        "providers": [
+            {
+                "id": "claudeAgent",
+                "driver": "claudeAgent",
+                "label": "Claude",
+                "enabled": True,
+                "status": "ready",
+                "checkedAt": NOW,
+                "ageMinutes": 1.0,
+                "stale": False,
+                "windows": [
+                    {
+                        "id": "five_hour",
+                        "kind": "session",
+                        "label": "Session",
+                        "usedPercent": 95.0,
+                        "remainingPercent": 5.0,
+                        "resetsAt": "2026-12-25T14:00:00+09:00",
+                        "windowDurationMins": 300,
+                    },
+                    {
+                        # 84 of 168 hours elapsed -> elapsed 50%, used 40% -> slack +10
+                        "id": "seven_day",
+                        "kind": "weekly",
+                        "label": "Weekly",
+                        "usedPercent": 40.0,
+                        "remainingPercent": 60.0,
+                        "resetsAt": "2026-12-29T00:00:00+09:00",
+                        "windowDurationMins": 10080,
+                    },
+                ],
+            },
+            {
+                "id": "codex",
+                "driver": "codex",
+                "label": "Codex",
+                "enabled": True,
+                "status": "ready",
+                "checkedAt": "2026-12-25T08:00:00+09:00",
+                "ageMinutes": 240.0,
+                "stale": True,
+                "windows": [
+                    {
+                        "id": "secondary",
+                        "kind": "weekly",
+                        "label": "Weekly",
+                        "usedPercent": 0.0,
+                        "remainingPercent": 100.0,
+                        "resetsAt": None,
+                        "windowDurationMins": 10080,
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def provider_cache(instance_id: str, label: str, *, enabled: bool = True, models: list = None) -> dict:
+    return {
+        "instanceId": instance_id,
+        "driver": instance_id,
+        "displayName": label,
+        "enabled": enabled,
+        "status": "ready",
+        "auth": {"email": "secret-user@example.com", "accessToken": "super-secret-token"},
+        "skills": [{"name": "s", "path": "C:/private/skill"}],
+        "models": models
+        if models is not None
+        else [
+            {
+                "slug": f"{instance_id}-big",
+                "name": "Big Model",
+                "isDefault": True,
+                "aliases": ["big"],
+                "capabilities": {
+                    "optionDescriptors": [
+                        {
+                            "id": "effort",
+                            "type": "select",
+                            "description": "secret-ish description",
+                            "options": [{"id": "low", "label": "Low"}, {"id": "high", "label": "High"}],
+                            "currentValue": "low",
+                        }
+                    ]
+                },
+            },
+            {"slug": f"{instance_id}-small", "name": "Small Model"},
+        ],
+    }
+
+
+class RouteTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.t3_home = self.root / "t3"
+        caches = self.t3_home / "caches"
+        caches.mkdir(parents=True)
+        for name, payload in {
+            "claudeAgent.json": provider_cache("claudeAgent", "Claude"),
+            "codex.json": provider_cache("codex", "Codex"),
+            "cursor.json": provider_cache("cursor", "Cursor", enabled=False, models=[]),
+            "acpRegistry_local_general.json": provider_cache("acpRegistry_local_general", "Local"),
+            "acp-model-options-abc.json": {"binding": "x", "models": {}},
+            "codex-local-probe.json": {"executablePath": "C:/secret/codex.exe"},
+        }.items():
+            (caches / name).write_text(json.dumps(payload), encoding="utf-8")
+        self.usage_path = self.root / "usage.json"
+        self.usage_path.write_text(json.dumps(usage_snapshot()), encoding="utf-8")
+        self.profile_path = self.root / "state" / "route" / "profile.json"
+        env = {k: v for k, v in os.environ.items() if k not in ("T3_TOOLS_ROUTE_PROFILE", "T3_TOOLS_CALLER_CWD")}
+        self.env_patch = mock.patch.dict(os.environ, env, clear=True)
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv: str):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = cli.main(list(argv))
+            except SystemExit as exc:  # argparse errors
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def common(self) -> list:
+        return ["--profile", str(self.profile_path), "--t3-home", str(self.t3_home)]
+
+    def inputs_json(self, *extra: str) -> dict:
+        code, out, err = self.run_cli(
+            "inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW, "--format", "json", *extra
+        )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+
+class InputsTests(RouteTestCase):
+    def test_merges_quota_models_and_flags_unknown_plans(self) -> None:
+        report = self.inputs_json()
+        ids = [p["id"] for p in report["providers"]]
+        # metered providers first, disabled cursor excluded
+        self.assertEqual(ids, ["claudeAgent", "codex", "acpRegistry_local_general"])
+        needs = {n["provider"]: n["priority"] for n in report["needsUserInput"]}
+        self.assertEqual(
+            needs, {"claudeAgent": "required", "codex": "required", "acpRegistry_local_general": "optional"}
+        )
+        self.assertIn("route plan set claudeAgent", report["needsUserInput"][0]["recordWith"])
+        self.assertFalse(report["profile"]["exists"])
+
+    def test_pace_and_floor_computation(self) -> None:
+        claude = self.inputs_json()["providers"][0]
+        windows = {w["id"]: w for w in claude["quota"]["windows"]}
+        self.assertEqual(windows["seven_day"]["elapsedPercent"], 50.0)
+        self.assertEqual(windows["seven_day"]["paceSlackPercent"], 10.0)
+        self.assertTrue(windows["five_hour"]["nearLimit"])
+        self.assertFalse(windows["seven_day"]["nearLimit"])
+        self.assertEqual(claude["quota"]["nearLimitWindows"], ["five_hour"])
+        self.assertEqual(claude["quota"]["minLongWindowPaceSlackPercent"], 10.0)
+
+    def test_not_started_window_and_stale_warning(self) -> None:
+        report = self.inputs_json()
+        codex = report["providers"][1]
+        window = codex["quota"]["windows"][0]
+        self.assertTrue(window["notStarted"])
+        self.assertEqual(window["paceSlackPercent"], 100.0)
+        self.assertTrue(any("Codex: quota data is stale" in w for w in report["warnings"]))
+
+    def test_models_summary_full_none(self) -> None:
+        summary = self.inputs_json()["providers"][0]["models"]
+        self.assertEqual(summary[0], {
+            "id": "claudeAgent-big", "name": "Big Model", "isDefault": True,
+            "effort": "effort: low|high", "rating": None,
+        })
+        full = self.inputs_json("--models", "full")["providers"][0]["models"][0]
+        self.assertEqual(full["options"][0], {"id": "effort", "values": ["low", "high"], "type": "select", "default": "low"})
+        self.assertEqual(full["aliases"], ["big"])
+        self.assertEqual(self.inputs_json("--models", "none")["providers"][0]["models"], [])
+
+    def test_never_leaks_sensitive_fields(self) -> None:
+        for detail in ("summary", "full"):
+            code, out, err = self.run_cli(
+                "inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW,
+                "--format", "json", "--models", detail,
+            )
+            self.assertEqual(code, 0, err)
+            for needle in ("secret-user@example.com", "super-secret-token", "C:/private", "C:/secret", "description"):
+                self.assertNotIn(needle, out)
+
+    def test_quota_failure_still_reports_plans(self) -> None:
+        code, out, err = self.run_cli(
+            "inputs", *self.common(), "--usage-json", str(self.root / "missing.json"), "--format", "json"
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["quotaSource"]["error"], "usage_json_unreadable")
+        self.assertTrue(any("quota unavailable" in w for w in report["warnings"]))
+        self.assertTrue(all(p["quota"] is None for p in report["providers"]))
+
+    def test_markdown_output(self) -> None:
+        code, out, err = self.run_cli("inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW)
+        self.assertEqual(code, 0, err)
+        self.assertIn("| Claude (`claudeAgent`) | **unknown** |", out)
+        self.assertIn("## Needs user input", out)
+
+    def test_global_flags_before_subcommand(self) -> None:
+        code, out, err = self.run_cli(
+            *self.common(), "inputs", "--usage-json", str(self.usage_path), "--now", NOW, "--format", "json"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["profile"]["path"], str(self.profile_path))
+
+
+class ProfileTests(RouteTestCase):
+    def test_plan_set_roundtrip_and_clear(self) -> None:
+        code, _, err = self.run_cli(
+            "plan", "set", "claudeAgent", *self.common(), "--plan", "Max 20x", "--price", "$200/mo",
+            "--capacity-weight", "4",
+        )
+        self.assertEqual(code, 0, err)
+        saved = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["providers"]["claudeAgent"], {"plan": "Max 20x", "price": "$200/mo", "capacityWeight": 4.0})
+        self.assertIsNotNone(saved["reviewedAt"])
+
+        report = self.inputs_json()
+        claude = report["providers"][0]
+        self.assertTrue(claude["planKnown"])
+        self.assertEqual(claude["plan"]["plan"], "Max 20x")
+        self.assertNotIn("claudeAgent", [n["provider"] for n in report["needsUserInput"]])
+
+        code, _, err = self.run_cli("plan", "set", "claudeAgent", *self.common(), "--price", "-")
+        self.assertEqual(code, 0, err)
+        saved = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        self.assertNotIn("price", saved["providers"]["claudeAgent"])
+
+        code, _, _ = self.run_cli("plan", "unset", "claudeAgent", *self.common())
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.profile_path.read_text(encoding="utf-8"))["providers"], {})
+
+    def test_plan_set_unknown_provider_warns(self) -> None:
+        code, _, err = self.run_cli("plan", "set", "nope", *self.common(), "--plan", "x")
+        self.assertEqual(code, 0)
+        self.assertIn("not a provider", err)
+
+    def test_invalid_arguments_exit_2(self) -> None:
+        self.assertEqual(self.run_cli("plan", "set", "codex", *self.common())[0], 2)
+        self.assertEqual(self.run_cli("plan", "set", "codex", *self.common(), "--capacity-weight", "-3")[0], 2)
+        self.assertEqual(self.run_cli("model", "set", "codex", "m", *self.common(), "--tier", "9")[0], 2)
+        self.assertEqual(self.run_cli("bogus")[0], 2)
+        self.assertFalse(self.profile_path.exists())
+
+    def test_model_ratings_optional_and_attached(self) -> None:
+        code, _, err = self.run_cli(
+            "model", "set", "claudeAgent", "claudeAgent-big", *self.common(), "--tier", "5", "--windows", "five_hour, seven_day"
+        )
+        self.assertEqual(code, 0, err)
+        models = {m["id"]: m for m in self.inputs_json()["providers"][0]["models"]}
+        self.assertEqual(models["claudeAgent-big"]["rating"], {"tier": 5, "quotaWindows": ["five_hour", "seven_day"]})
+        self.assertIsNone(models["claudeAgent-small"]["rating"])
+        # rating without a plan does not make the plan known
+        self.assertIn("claudeAgent", [n["provider"] for n in self.inputs_json()["needsUserInput"]])
+
+        code, _, _ = self.run_cli("model", "unset", "claudeAgent", "claudeAgent-big", *self.common())
+        self.assertEqual(code, 0)
+        self.assertNotIn("claudeAgent", json.loads(self.profile_path.read_text(encoding="utf-8"))["providers"])
+
+    def test_tolerates_undefined_and_invalid_fields(self) -> None:
+        self.profile_path.parent.mkdir(parents=True)
+        self.profile_path.write_text(json.dumps({
+            "reviewedAt": "2026-01-01",
+            "providers": {
+                "claudeAgent": {"plan": "Pro", "capacityWeight": "lots", "models": {"x": {"tier": 7, "cost": None}}},
+                "codex": {},
+                "ghost": {"plan": "Old"},
+            },
+        }), encoding="utf-8")
+        report = self.inputs_json()
+        claude = report["providers"][0]
+        self.assertEqual(claude["plan"], {"plan": "Pro", "price": None, "capacityWeight": None, "notes": None})
+        joined = "\n".join(report["warnings"])
+        self.assertIn("capacityWeight must be a positive number", joined)
+        self.assertIn("tier must be an integer 1-5", joined)
+        self.assertIn("last reviewed", joined)
+        self.assertIn("'ghost' is not a known", joined)
+        self.assertIn("codex", [n["provider"] for n in report["needsUserInput"]])
+
+    def test_invalid_json_profile_is_runtime_error(self) -> None:
+        self.profile_path.parent.mkdir(parents=True)
+        self.profile_path.write_text("{not json", encoding="utf-8")
+        code, _, err = self.run_cli("plan", "show", *self.common())
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", err)
+
+    def test_refuses_symlinked_profile(self) -> None:
+        target = self.root / "elsewhere.json"
+        target.write_text("{}", encoding="utf-8")
+        self.profile_path.parent.mkdir(parents=True)
+        try:
+            os.symlink(target, self.profile_path)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        self.assertEqual(self.run_cli("plan", "show", *self.common())[0], 1)
+        self.assertEqual(self.run_cli("plan", "set", "codex", *self.common(), "--plan", "x")[0], 1)
+        self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+
+    def test_plan_show_json(self) -> None:
+        self.run_cli("plan", "set", "codex", *self.common(), "--plan", "Pro")
+        code, out, _ = self.run_cli("plan", "show", *self.common(), "--format", "json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertTrue(data["exists"])
+        self.assertEqual(data["providers"]["codex"]["plan"], "Pro")
+
+
+class SetupTests(RouteTestCase):
+    def test_setup_requires_tty(self) -> None:
+        with mock.patch.object(cli, "is_interactive", return_value=False):
+            code, _, err = self.run_cli("setup", *self.common(), "--usage-json", str(self.usage_path))
+        self.assertEqual(code, 2)
+        self.assertIn("route plan set", err)
+
+    def test_setup_flow_saves_plans_and_skips_optional_fields(self) -> None:
+        answers = iter([
+            "Max 5x", "", "",   # Claude: plan, skip price, skip weight
+            "Plus", "$20/mo", "1",  # Codex
+            "local", "", "",    # Local
+            "y",                # rate models?
+            "y", "4", "",       # rate Claude models: big tier 4, skip cost
+            "", "",             # small: skip both
+            "n",                # skip Codex models
+            "n",                # skip Local models
+            "",                 # save (default yes)
+        ])
+        with mock.patch.object(cli, "is_interactive", return_value=True), \
+                mock.patch("builtins.input", lambda _prompt="": next(answers)):
+            code, out, err = self.run_cli("setup", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Saved", out)
+        saved = json.loads(self.profile_path.read_text(encoding="utf-8"))["providers"]
+        self.assertEqual(saved["claudeAgent"], {"plan": "Max 5x", "models": {"claudeAgent-big": {"tier": 4}}})
+        self.assertEqual(saved["codex"], {"plan": "Plus", "price": "$20/mo", "capacityWeight": 1.0})
+        self.assertEqual(saved["acpRegistry_local_general"], {"plan": "local"})
+
+    def test_setup_abort_saves_nothing(self) -> None:
+        def eof(_prompt=""):
+            raise EOFError
+
+        with mock.patch.object(cli, "is_interactive", return_value=True), mock.patch("builtins.input", eof):
+            code, _, err = self.run_cli("setup", *self.common(), "--usage-json", str(self.usage_path))
+        self.assertEqual(code, 1)
+        self.assertIn("nothing saved", err)
+        self.assertFalse(self.profile_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

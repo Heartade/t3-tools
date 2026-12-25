@@ -1,0 +1,114 @@
+---
+name: agent-model-routing
+description: Choose the provider, model, and reasoning effort before delegating work to another agent — T3 Code `delegate_task`, Claude Code `Agent` subagents, Codex `spawn_agent`, Workflow `agent()` calls, or scheduled agent runs. Reads remaining subscription quota, the user's subscription plan per provider, and available models from `t3-tools route inputs`, and asks the user when a plan is unknown or the choice is genuinely unclear. Use whenever you are about to start a subagent or child task whose provider or model the user has not fixed, or when asked which model or provider to use.
+---
+
+# Agent Model Routing
+
+Pick the **cheapest model that can do the task well**, on the **provider with the most quota to spare**, at the **lowest effort that suffices**. Run this before every delegation where the provider or model is your choice.
+
+## 0. Skip conditions
+
+- The user named a provider, model, or effort: use exactly that. Never switch unasked, even if quota is low; warn instead.
+- The task is a handful of tool calls: do it yourself. A subagent always costs more than it looks.
+
+## 1. Gather inputs
+
+```sh
+t3-tools route inputs                  # compact Markdown: plans, quota, pace, models, open questions
+t3-tools route inputs --format json    # same data for programmatic use (add --models full for every option)
+# without the launcher: mise run t3-tools:route:inputs -- --format json
+```
+
+The report gives, per provider:
+
+- **Plan**: `plan` (the subscription the user is on), plus optional `price` and `capacityWeight`.
+- **Quota windows**: `remainingPercent`, `resetsAt`, `elapsedPercent`, `paceSlackPercent`, `nearLimit`, `stale`.
+- **Models**: id, default flag, and effort levels. Optional user ratings: `tier` 1–5, `cost` 1–5, `quotaWindows`.
+- **`needsUserInput`** and **`warnings`**.
+
+In T3 Code, also call `orchestrator_capabilities` (once per thread). It is the authority on which `providerInstanceId`, model ids, and option values `delegate_task` accepts. Read quota once per routing decision, and reuse it for a whole fan-out.
+
+## 2. Resolve unknown plans: ask the user
+
+The plan is the one input you cannot infer. Before routing, check `needsUserInput`:
+
+- **Ask** about every `priority: "required"` entry: a provider with tracked subscription quota whose plan is unknown. Put all unknown plans in **one** question, then record each answer:
+  `t3-tools route plan set <provider> --plan "<answer>"` (add `--price` if they mention one).
+- Ask about `optional` entries (providers without quota data, e.g. Copilot or local models) only if you are actually considering routing there.
+- Answers are recorded for every future session, so ask once, not every time.
+- If the user prefers a guided flow, suggest they run `t3-tools route setup` in a terminal. It is interactive, so never run it yourself.
+
+## 3. Classify the task → capability needed and starting effort
+
+| Class | Examples | Capability | Start effort |
+| --- | --- | --- | --- |
+| Mechanical | rename, format, bulk edits with a clear rule, grep-and-summarize, changelog | light/fast models | low |
+| Standard | implement a well-specified change, write tests, focused research, docs | mid-tier | medium |
+| Hard | ambiguous specs, subtle debugging, architecture, security or correctness review, large refactors | top-tier | high |
+| Frontier | a top-tier attempt failed, very high stakes, or the user asks for the best | the strongest available | high |
+
+**Ratings are optional.** When a model has no `rating`, place it with your own knowledge of the model family. Within a family, newer and larger is stronger (e.g. Claude: Haiku < Sonnet < Opus < Fable). For a model name you cannot place, prefer the provider's `isDefault` model. A user-set `tier`/`cost` overrides your judgment.
+
+Bias rules:
+
+- Prefer a **stronger model at lower effort** over a weaker one at max effort. `max`/`ultra`/`ultrathink`/`persistent` efforts multiply token use: use them only on request or after a failed attempt.
+- **Independent review** (code review, verification, second opinion): prefer a different provider or model family than the one that wrote the work.
+- **Fan-out** of many similar children: lowest adequate capability, spread across providers with slack.
+- **Private or offline-safe mechanical work** can go to `local` models when present. They are free but weaker and slower.
+
+## 4. Weigh quota and plan
+
+Drop candidates whose provider `status` isn't `ready`, has `needsUsageAccess`, or has a `nearLimit` window the model draws from. A model draws from its `quotaWindows` if set, otherwise from the matching windows by label: e.g. Antigravity's "Gemini Models" vs "Claude and GPT models" pools, or Claude's separate "Weekly · Fable" window.
+
+Among the rest:
+
+1. **Pace slack** (`paceSlackPercent`, already computed): positive means under-used for this point in the window. Use the minimum across the candidate's weekly windows. A `notStarted` window counts as fully available.
+2. **Plan capacity**: the same % is worth more on a bigger plan. Estimate relative capacity from the plan names with your own knowledge; a user-set `capacityWeight` overrides your estimate. Plan `none` means no subscription: treat its capacity as small and avoid paying per use unless asked. Plan `local` means free, but limited by the user's hardware.
+3. **Use-it-or-lose-it**: a weekly window resetting within ~24 h with a lot remaining is the best place for heavy work.
+4. **Stale data** (`stale: true`): the numbers are optimistic. Prefer fresh providers when it is close.
+
+## 5. Choose, or ask when confidence is very low
+
+Pick the lowest adequate capability, then the best quota position. Break ties by lower cost, then by the parent's own provider (cheaper hand-off).
+
+**Ask the user instead of guessing** when any of these hold:
+
+- Every adequate candidate is near limit, unavailable, or has stale or missing quota data.
+- The choice spends a lot: a large fan-out, long runs at high effort, or a pick that would push a weekly window below its floor.
+- The task needs capability you cannot confidently place on any available model, or the signals conflict sharply (e.g. the only strong model is on the provider with no quota).
+
+Don't ask about routine choices where the cheap answer is clearly fine. When you do ask, make the question self-contained: 2–3 concrete options (provider / model / effort, each with a one-line trade-off) and your recommendation first. Use your structured question tool if you have one (e.g. Claude Code's `AskUserQuestion`), otherwise ask in chat and wait.
+
+**If you cannot ask** (you are a child agent, a scheduled run, or non-interactive): choose conservatively — the cheapest adequate model on the parent's provider — and list the unknown plans or low-confidence choice in your final report.
+
+Before dispatching, state the choice in one line:
+`Routing: codex / <model> (reasoningEffort=medium): standard task; Claude weekly is near pace, Codex has +20 slack on a larger plan.`
+
+## 6. Dispatch with the right tool
+
+Use the live schema of your tool. These are shapes, not exact signatures:
+
+| Environment | Same provider as you, default settings | Other provider, model, or settings |
+| --- | --- | --- |
+| T3 Code (any agent) | Native subagent tool (Claude `Agent`, Codex `spawn_agent`) | `delegate_task` with `target: { providerInstanceId, model, options: { <effort option id>: <value> } }`. Effort option ids vary (`effort`, `reasoningEffort`, `thought_level`): copy them from `orchestrator_capabilities` or the `effort` field of `route inputs` |
+| Claude Code (no T3) | `Agent` with `model` alias (`haiku`/`sonnet`/`opus`/`fable`) | Not available: route within Claude only |
+| Codex (no T3) | `spawn_agent` per its schema | Not available |
+| Workflow scripts | `agent(prompt, { model })` per the workflow reference | |
+
+## 7. Worked example (illustrative numbers)
+
+Plans recorded: Claude on a top-tier plan, Codex on an entry plan, Antigravity unknown → ask once, then record it.
+
+Quota: Claude weekly pace slack +3. Codex weekly −4 with 22% left. Antigravity Gemini weekly +38, and its Claude/GPT pool not started.
+
+- *Mechanical bulk edit*: a light Gemini model on Antigravity (largest slack). Claude Haiku is the alternative.
+- *Hard review of Claude-written code*: top-tier from a different family. Codex is over pace on a small plan, so use Antigravity's strongest Gemini model, or a Claude model via Antigravity's unused third-party pool.
+- *Standard implementation in this Claude thread*: Claude is near pace on a big plan. Native `Agent` with Sonnet at medium.
+- *Twenty-child fan-out at high effort*: big spend, so confirm the provider split with the user first.
+
+## Rules
+
+- Never read raw `%T3CODE_HOME%/caches/*.json` or the profile file directly. Use `t3-tools route` and `t3-tools usage` (see the `t3-usage` skill).
+- The profile holds plan names, prices, and ratings only: never record account ids, emails, or tokens in it.
+- If `warnings` says the profile review is old, ask the user once whether their plans are still current.
