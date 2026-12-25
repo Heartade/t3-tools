@@ -40,7 +40,8 @@ SESSION_FLOOR_PERCENT = 10.0
 LONG_WINDOW_FLOOR_PERCENT = 15.0
 LONG_WINDOW_MINUTES = 24 * 60
 # Pace is noise until a window has run for a while: 1% used in the first hour of a
-# week reads as "over pace". Windows below this elapsed share report no pace slack.
+# week reads as "over pace". A window below this elapsed share reports no pace slack,
+# unless it has also used more than this share: heavy early use is a real signal.
 EARLY_WINDOW_PERCENT = 5.0
 CLEAR = "-"
 
@@ -413,7 +414,12 @@ def enrich_window(window: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         minutes_until = max(0.0, (resets - now).total_seconds() / 60.0)
         if duration:
             elapsed = clamp(100.0 * (1.0 - minutes_until / duration))
-    early = not not_started and elapsed is not None and elapsed < EARLY_WINDOW_PERCENT
+    early = (
+        not not_started
+        and elapsed is not None
+        and elapsed < EARLY_WINDOW_PERCENT
+        and (used or 0.0) <= EARLY_WINDOW_PERCENT
+    )
     if not_started:
         slack = 100.0
     elif elapsed is not None and used is not None and not early:

@@ -219,6 +219,14 @@ class InputsTests(RouteTestCase):
         self.assertIn("| just started |", row)
         self.assertIn("pace slack just started", out)
 
+        # Heavy use right after the reset is a real signal, not noise: report it.
+        snapshot["providers"][-1]["windows"][1].update(usedPercent=50.0, remainingPercent=50.0)
+        self.usage_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        quota = next(p for p in self.inputs_json()["providers"] if p["id"] == "antigravity")["quota"]
+        heavy = next(w for w in quota["windows"] if w["id"] == "3p-weekly")
+        self.assertFalse(heavy["earlyWindow"])
+        self.assertEqual(heavy["paceSlackPercent"], -49.9)
+
     def test_not_started_window_and_stale_warning(self) -> None:
         report = self.inputs_json()
         codex = report["providers"][1]
