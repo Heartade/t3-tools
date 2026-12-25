@@ -13,6 +13,7 @@ tokens, credentials, emails, workspace IDs, or raw authentication payloads.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
@@ -21,6 +22,8 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from t3_usage import refresh
 
 DEFAULT_STALE_MINUTES = 90.0
 KST = timezone(timedelta(hours=9), name="KST")
@@ -514,6 +517,35 @@ def load_previous_checked_map(log_dir: Path, now_kst: datetime) -> Dict[str, Opt
     return {}
 
 
+def refresh_providers(
+    providers: List[Dict[str, Any]], mode: str, t3_home: Path, recorded_at: datetime, stale_minutes: float
+) -> None:
+    """Replace cached quota in place with live numbers from each provider's CLI."""
+    targets = [p for p in providers if p["id"] in refresh.QUERIES and (mode == "all" or p["stale"])]
+    if not targets:
+        return
+
+    def query(provider: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        try:
+            raw = refresh.QUERIES[provider["id"]](t3_home, recorded_at)
+        except refresh.RefreshError as exc:
+            return [], str(exc)
+        windows = [w for w in (sanitize_window(item) for item in raw) if w and w["usedPercent"] is not None]
+        return windows, None if windows else "no_windows_reported"
+
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        for provider, (windows, error) in zip(targets, pool.map(query, targets)):
+            if error:
+                provider["refreshError"] = error
+                continue
+            for key in ("needsUsageAccess", "unavailableReason", "resetCredits"):
+                provider.pop(key, None)
+            provider.update(
+                windows=windows, checkedAt=format_kst_iso(recorded_at), ageMinutes=0.0,
+                stale=False, unchangedFromPrevious=False, refreshed=True,
+            )
+
+
 def take_snapshot(
     source_mode: str,
     t3_cmd: str,
@@ -522,6 +554,7 @@ def take_snapshot(
     previous_checked: Dict[str, Optional[str]],
     include_disabled: bool,
     now_kst: Optional[datetime] = None,
+    refresh_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     recorded_at = (now_kst or datetime.now(KST)).astimezone(KST)
     used_source = source_mode
@@ -567,6 +600,9 @@ def take_snapshot(
         )
         if cache_err is not None:
             raise RuntimeError(f"Failed to read local T3 cache under {t3_home}: {cache_err}")
+
+    if refresh_mode:
+        refresh_providers(providers, refresh_mode, t3_home, recorded_at, stale_minutes)
 
     snapshot: Dict[str, Any] = {
         "schemaVersion": 1,
@@ -905,7 +941,7 @@ def render_summary_markdown(summary: Dict[str, Any], include_hourly: bool = Fals
     lines.extend(
         [
             "",
-            "> 참고: T3 CLI 및 로컬 캐시는 자체 원격 새로고침을 수행하지 않으므로, 무인 구간에서 T3 클라이언트가 비활성이면 `마지막 확인 (KST)` 시각이 정체될 수 있다.",
+            "> 참고: T3 CLI 및 로컬 캐시는 자체 원격 새로고침을 수행하지 않으므로(`record --refresh`를 쓰지 않은 경우), 무인 구간에서 T3 클라이언트가 비활성이면 `마지막 확인 (KST)` 시각이 정체될 수 있다.",
         ]
     )
     return "\n".join(lines)
@@ -940,6 +976,10 @@ def render_snapshot_markdown(snapshot: Dict[str, Any]) -> str:
         )
         if prov.get("unchangedFromPrevious"):
             fresh += " · 직전과 동일"
+        if prov.get("refreshed"):
+            fresh += " · CLI 갱신"
+        if prov.get("refreshError"):
+            fresh += f" · 갱신 실패({prov['refreshError']})"
         windows = prov.get("windows") or []
         if not windows:
             reason = "권한 필요" if prov.get("needsUsageAccess") else (prov.get("unavailableReason") or "창 없음")
@@ -989,6 +1029,16 @@ def add_common_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: 
     )
 
 
+def add_refresh_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--refresh",
+        nargs="?",
+        const="stale",
+        choices=("stale", "all"),
+        help="claude/codex/agy CLI로 실시간 조회한다: stale(기본, 정체된 프로바이더만) 또는 all",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="t3-tools usage",
@@ -1028,6 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="파일에 쓰지 않고 기록될 JSON 스냅샷만 출력한다",
     )
     rec.add_argument("--format", choices=("text", "json"), default="text")
+    add_refresh_argument(rec)
 
     show = subparsers.add_parser("show", help="현재 구독 잔여량을 파일에 쓰지 않고 출력한다")
     add_common_arguments(show, suppress_defaults=True)
@@ -1035,6 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES)
     show.add_argument("--include-disabled", action="store_true")
     show.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    add_refresh_argument(show)
 
     summ = subparsers.add_parser("summary", help="일일 구독 잔여량 요약을 출력한다")
     add_common_arguments(summ, suppress_defaults=True)
@@ -1074,6 +1126,7 @@ def run_command(args: argparse.Namespace) -> int:
             previous_checked=previous,
             include_disabled=args.include_disabled,
             now_kst=now_kst,
+            refresh_mode=args.refresh,
         )
         if args.dry_run:
             print(json.dumps(snapshot, ensure_ascii=False, indent=2))
@@ -1127,6 +1180,7 @@ def run_command(args: argparse.Namespace) -> int:
             previous_checked=previous,
             include_disabled=args.include_disabled,
             now_kst=now_kst,
+            refresh_mode=args.refresh,
         )
         if args.format == "json":
             print(json.dumps(snapshot, ensure_ascii=False, indent=2))

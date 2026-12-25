@@ -25,6 +25,7 @@ import argparse
 from datetime import date, datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -367,9 +368,12 @@ def fetch_usage_snapshot(args: argparse.Namespace) -> Tuple[Optional[Dict[str, A
         cmd += ["--t3-home", str(resolve_t3_home(args.t3_home))]
     if args.include_disabled:
         cmd.append("--include-disabled")
+    if args.refresh:
+        cmd += ["--refresh", args.refresh]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=150 if args.refresh else 60, env=env
         )
     except subprocess.TimeoutExpired:
         return None, "usage_timeout"
@@ -429,20 +433,87 @@ def enrich_window(window: Dict[str, Any], now: datetime) -> Dict[str, Any]:
     }
 
 
-def summarize_quota(provider: Dict[str, Any], now: datetime) -> Dict[str, Any]:
-    windows = [enrich_window(w, now) for w in provider.get("windows") or [] if isinstance(w, dict)]
+def pool_name(label: str) -> Optional[str]:
+    """'Gemini Models · Weekly' belongs to the separate 'Gemini Models' pool."""
+    name, sep, window = label.rpartition(" · ")
+    return name if sep and window in ("Weekly", "5-hour") else None
+
+
+def model_scope(label: str) -> Optional[str]:
+    """'Weekly · Fable' is an extra limit that only applies to Fable models."""
+    window, sep, name = label.partition(" · ")
+    return name if sep and window == "Weekly" else None
+
+
+def window_minimums(windows: List[Dict[str, Any]]) -> Dict[str, Any]:
     remaining = [w["remainingPercent"] for w in windows if w["remainingPercent"] is not None]
     long_slack = [w["paceSlackPercent"] for w in windows if w["longWindow"] and w["paceSlackPercent"] is not None]
+    return {
+        "minRemainingPercent": min(remaining) if remaining else None,
+        "minLongWindowPaceSlackPercent": min(long_slack) if long_slack else None,
+    }
+
+
+def summarize_pools(windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for window in windows:
+        name = pool_name(str(window["label"] or ""))
+        if name:
+            grouped.setdefault(name, []).append(window)
+    if len(grouped) < 2:
+        return []
+    return [
+        {
+            "name": name,
+            "windowIds": [w["id"] for w in members],
+            **window_minimums(members),
+            "nearLimitWindows": [w["id"] for w in members if w["nearLimit"]],
+        }
+        for name, members in grouped.items()
+    ]
+
+
+def assign_quota_windows(model: Dict[str, Any], quota: Dict[str, Any]) -> None:
+    """Tag a model with the quota windows it draws from. A user rating wins."""
+    rated = (model.get("rating") or {}).get("quotaWindows")
+    if rated:
+        model["quotaWindows"] = rated
+        return
+    model_id = str(model["id"]).lower()
+    pools = quota.get("pools")
+    if pools:
+        for pool in pools:
+            words = re.findall(r"[a-z]+", pool["name"].lower())
+            if any(family in words and family in model_id for family in ("gemini", "claude", "gpt")):
+                model["quotaPool"] = pool["name"]
+                model["quotaWindows"] = pool["windowIds"]
+                return
+        return
+    applies = []
+    for window in quota["windows"]:
+        scope = model_scope(str(window["label"] or ""))
+        if scope is None or scope.lower() in model_id:
+            applies.append(window["id"])
+    if applies:
+        model["quotaWindows"] = applies
+
+
+def summarize_quota(provider: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    windows = [enrich_window(w, now) for w in provider.get("windows") or [] if isinstance(w, dict)]
+    pools = summarize_pools(windows)
+    # One number across separate pools would be wrong for every model, so leave it empty.
+    shared = [] if pools else [w for w in windows if model_scope(str(w["label"] or "")) is None]
     summary: Dict[str, Any] = {
         "checkedAt": provider.get("checkedAt"),
         "ageMinutes": provider.get("ageMinutes"),
         "stale": bool(provider.get("stale")),
-        "minRemainingPercent": min(remaining) if remaining else None,
-        "minLongWindowPaceSlackPercent": min(long_slack) if long_slack else None,
+        **window_minimums(shared),
         "nearLimitWindows": [w["id"] for w in windows if w["nearLimit"]],
         "windows": windows,
     }
-    for key in ("resetCredits", "needsUsageAccess", "unavailableReason"):
+    if pools:
+        summary["pools"] = pools
+    for key in ("resetCredits", "needsUsageAccess", "unavailableReason", "refreshed", "refreshError"):
         if provider.get(key) is not None:
             summary[key] = provider[key]
     return summary
@@ -597,6 +668,11 @@ def build_report(
             item["rating"] = (compact(rating) or None) if rating else None
             models.append(item)
 
+        quota = summarize_quota(quota_raw, now) if quota_raw else None
+        if quota:
+            for item in models:
+                assign_quota_windows(item, quota)
+
         record: Dict[str, Any] = {
             "id": provider_id,
             "label": label,
@@ -606,7 +682,7 @@ def build_report(
             "subscriptionMetered": metered,
             "plan": plan,
             "planKnown": plan_known,
-            "quota": summarize_quota(quota_raw, now) if quota_raw else None,
+            "quota": quota,
             "modelsIncomplete": bool(cat and cat["modelsIncomplete"]),
             "models": models,
         }
@@ -692,12 +768,14 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             plan += f" ({p['plan']['price']})"
         age = quota.get("ageMinutes")
         age_text = "—" if age is None else f"{age:.0f} min" + (" (stale)" if quota.get("stale") else "")
-        lines.append(
-            f"| {p['label']} (`{p['id']}`) | {plan} | {p['status'] or '—'} | "
-            f"{fmt_pct(quota.get('minRemainingPercent'))} | "
-            f"{fmt_signed(quota.get('minLongWindowPaceSlackPercent'))} | "
-            f"{', '.join(quota.get('nearLimitWindows') or []) or '—'} | {age_text} |"
-        )
+        rows = [(f"{p['label']} · {pool['name']}", pool) for pool in quota.get("pools") or []]
+        for name, numbers in rows or [(p["label"], quota)]:
+            lines.append(
+                f"| {name} (`{p['id']}`) | {plan} | {p['status'] or '—'} | "
+                f"{fmt_pct(numbers.get('minRemainingPercent'))} | "
+                f"{fmt_signed(numbers.get('minLongWindowPaceSlackPercent'))} | "
+                f"{', '.join(numbers.get('nearLimitWindows') or []) or '—'} | {age_text} |"
+            )
     lines.append("")
     for p in report["providers"]:
         if not p["quota"] or not p["quota"]["windows"]:
@@ -714,15 +792,26 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
     for p in report["providers"]:
         if not p["models"]:
             continue
-        names = []
+        pools = [pool["name"] for pool in (p["quota"] or {}).get("pools") or []]
+        scoped = {
+            w["id"]: w["label"]
+            for w in (p["quota"] or {}).get("windows") or []
+            if model_scope(str(w["label"] or ""))
+        }
+        names: Dict[Optional[str], List[str]] = {}
         for m in p["models"]:
             text = f"`{m['id']}`" + (" (default)" if m["isDefault"] else "")
             rating = m.get("rating") or {}
             bits = [f"{k} {rating[k]}" for k in ("tier", "cost") if rating.get(k) is not None]
             if bits:
                 text += f" [{', '.join(bits)}]"
-            names.append(text)
-        lines.append(f"- {p['label']}: " + ", ".join(names))
+            extra = [scoped[i] for i in m.get("quotaWindows") or [] if i in scoped]
+            if extra:
+                text += f" (also limited by {', '.join(extra)})"
+            names.setdefault(m.get("quotaPool"), []).append(text)
+        for pool, members in names.items():
+            title = p["label"] + (f" · {pool or 'pool unknown'}" if pools else "")
+            lines.append(f"- {title}: " + ", ".join(members))
     lines.append("")
     if report["needsUserInput"]:
         lines.append("## Needs user input")
@@ -916,6 +1005,11 @@ def add_report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES,
                         help=f"Quota older than this is marked stale (default: {int(DEFAULT_STALE_MINUTES)})")
     parser.add_argument("--include-disabled", action="store_true", help="Include disabled providers")
+    refresh = parser.add_mutually_exclusive_group()
+    refresh.add_argument("--refresh", nargs="?", const="all", default="all", choices=("stale", "all"),
+                         help="Which providers to query live via the claude/codex/agy CLIs (default: all)")
+    refresh.add_argument("--no-refresh", dest="refresh", action="store_const", const=None,
+                         help="Read cached quota only")
     parser.add_argument("--models", choices=("summary", "full", "none"), default="summary",
                         help="Model detail: summary (id, name, default, effort levels), full (all options), none")
     parser.add_argument("--usage-json", help="Read quota from this `usage show --format json` file ('-' = stdin)")

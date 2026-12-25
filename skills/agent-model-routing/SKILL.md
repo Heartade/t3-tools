@@ -15,10 +15,12 @@ Pick the **cheapest model that can do the task well**, on the **provider with th
 ## 1. Gather inputs
 
 ```sh
-t3-tools route inputs                  # compact Markdown: plans, quota, pace, models, open questions
+t3-tools route inputs                  # compact Markdown: plans, live quota, pace, models, open questions
 t3-tools route inputs --format json    # same data for programmatic use (add --models full for every option)
 # without the launcher: mise run t3-tools:route:inputs -- --format json
 ```
+
+**Quota is read live by default** through the claude / codex / agy CLIs (a few seconds, no model runs). Don't pass `--no-refresh` for a routing decision. If a provider still shows `stale: true` or a `refreshError` (e.g. its CLI is missing or signed out), treat its numbers as old and say so.
 
 The report gives, per provider:
 
@@ -59,14 +61,16 @@ Bias rules:
 
 ## 4. Weigh quota and plan
 
-Drop candidates whose provider `status` isn't `ready`, has `needsUsageAccess`, or has a `nearLimit` window the model draws from. A model draws from its `quotaWindows` if set, otherwise from the matching windows by label: e.g. Antigravity's "Gemini Models" vs "Claude and GPT models" pools, or Claude's separate "Weekly · Fable" window.
+Drop candidates whose provider `status` isn't `ready`, has `needsUsageAccess`, or has a `nearLimit` window the model draws from. Each model lists those windows in `quotaWindows`.
+
+**Separate pools are separate budgets.** Antigravity meters "Gemini Models" and "Claude and GPT models" apart: the table has one row per pool, models are listed under their pool (`quotaPool`), and `quota.pools` has each pool's numbers. Judge a model only by its own pool, and never skip the provider because the other pool is low. A model-scoped window such as Claude's "Weekly · Fable" applies only to the models that list it.
 
 Among the rest:
 
 1. **Pace slack** (`paceSlackPercent`, already computed): positive means under-used for this point in the window. Use the minimum across the candidate's weekly windows. A `notStarted` window counts as fully available.
 2. **Plan capacity**: the same % is worth more on a bigger plan. Estimate relative capacity from the plan names with your own knowledge; a user-set `capacityWeight` overrides your estimate. Plan `none` means no subscription: treat its capacity as small and avoid paying per use unless asked. Plan `local` means free, but limited by the user's hardware.
 3. **Use-it-or-lose-it**: a weekly window resetting within ~24 h with a lot remaining is the best place for heavy work.
-4. **Stale data** (`stale: true`): the numbers are optimistic. Prefer fresh providers when it is close.
+4. **Stale data** (`stale: true`): the live read failed, so the numbers are optimistic. Prefer fresh providers when it is close.
 
 ## 5. Choose, or ask when confidence is very low
 

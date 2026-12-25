@@ -15,6 +15,7 @@ Prefer `t3-tools` if available on `PATH`; otherwise invoke via `mise` against th
 # Preferred (from any workspace when t3-tools is on PATH)
 t3-tools usage show
 t3-tools usage show --format json
+t3-tools usage show --refresh          # re-read stale providers live through their own CLIs
 t3-tools usage record
 t3-tools usage summary --hourly
 t3-tools usage summary --date 2026-12-22 --window diary --hourly --format json
@@ -32,6 +33,7 @@ mise run t3-tools:usage:summary -- --hourly
   - `--source auto|cli|cache` (default `auto`: tries `t3 usage limits`, falls back to `T3CODE_HOME/caches/*.json`, default `~/.t3/caches/*.json`)
   - `--stale-minutes <N>` (default `90`)
   - `--include-disabled`
+  - `--refresh [stale|all]` — Query `claude`, `codex`, and `agy` for live quota (`stale`, the default, only re-reads stale providers). No model runs. Also works on `record`.
 - **`record`** — Appends one JSONL snapshot to the local user state directory outside Git (`%LOCALAPPDATA%\t3-tools\usage` on Windows, `~/Library/Application Support/t3-tools/usage` on macOS unless `XDG_STATE_HOME` is set, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/usage` on Linux; overridable via `--log-dir` or `T3_TOOLS_USAGE_LOG_DIR`).
   - `--skip-if-unchanged` — Skip writing if all providers have the same `checkedAt` as the previous snapshot
   - `--dry-run` — Print the snapshot JSON without writing
@@ -44,6 +46,7 @@ mise run t3-tools:usage:summary -- --hourly
 
 ## Operational Rules & Caveats
 
-1. **Cache freshness**: Neither `t3 usage limits` nor reading local cache triggers a remote provider API poll. When T3 Code has been closed or idle without an active client lease, `checkedAt` may lag behind `recordedAt`. Always inspect `stale`, `ageMinutes`, and `lastCheckedAt` before concluding usage did not change.
-2. **Privacy**: The tool strictly whitelists non-sensitive fields and never reads or prints auth tokens, emails, credentials, or workspace IDs. Do not manually read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) files to bypass the tool.
-3. **Never auto-edit diary files**: `summary` prints Markdown to `stdout` only; only insert it into a diary if the user explicitly asks to edit that file.
+1. **Refresh stale data**: when a provider you need is `stale`, rerun with `--refresh` before reporting or acting on its numbers. `show` does not save the result (`record --refresh` does). A `refreshError` means the old numbers are still in place: say so.
+2. **Cache freshness**: Neither `t3 usage limits` nor reading local cache triggers a remote provider API poll. When T3 Code has been closed or idle without an active client lease, `checkedAt` may lag behind `recordedAt`. Always inspect `stale`, `ageMinutes`, and `lastCheckedAt` before concluding usage did not change.
+3. **Privacy**: The tool strictly whitelists non-sensitive fields and never reads or prints auth tokens, emails, credentials, or workspace IDs. Do not manually read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) files to bypass the tool.
+4. **Never auto-edit diary files**: `summary` prints Markdown to `stdout` only; only insert it into a diary if the user explicitly asks to edit that file.
