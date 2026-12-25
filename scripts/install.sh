@@ -155,6 +155,32 @@ ${cand}"
   done
 fi
 
+# Copy over the existing file so a symlinked config (e.g. from dotfiles) stays a symlink.
+replace_config() {
+  cat "$1" > "$MISE_CONFIG"
+  rm -f "$1"
+}
+
+# The line-based editor only understands a [task_config] table whose includes array
+# is empty, opens a multi-line list, or holds plain strings without brackets.
+can_edit_config() {
+  awk -v sq="'" '
+    /^[[:space:]]*["]?task_config["]?[[:space:]]*[.=]/ { bad = 1 }
+    /^[[:space:]]*\[\[?[[:space:]]*["]?task_config/ {
+      if ($0 !~ /^[[:space:]]*\[task_config\][[:space:]]*(#.*)?$/) bad = 1
+    }
+    /^[[:space:]]*\[/ { in_tc = ($0 ~ /^[[:space:]]*\[task_config\]/) }
+    in_tc && /^[[:space:]]*["]?includes["]?[[:space:]]*=/ {
+      line = $0
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      str = "(\"[^]\"\\[]*\"|" sq "[^]" sq "[]*" sq ")"
+      one_line = "^\\[[[:space:]]*(" str "([[:space:]]*,[[:space:]]*" str ")*[[:space:]]*,?)?[[:space:]]*\\][[:space:]]*(#.*)?$"
+      if ($0 !~ /^[[:space:]]*includes/ || (line !~ /^\[[[:space:]]*(#.*)?$/ && line !~ one_line)) bad = 1
+    }
+    END { exit bad }
+  ' "$1"
+}
+
 if [ "$DO_MISE" -eq 1 ]; then
   GLOB_PATH="$REPO_ROOT/tools/*/mise.tasks.toml"
   ENTRY="  \"$GLOB_PATH\", # t3-tools-managed"
@@ -164,12 +190,16 @@ if [ "$DO_MISE" -eq 1 ]; then
       if [ "$DRY_RUN" -eq 0 ]; then
         TMP_FILE="${MISE_CONFIG}.tmp.$$"
         grep -v '# t3-tools-managed' "$MISE_CONFIG" > "$TMP_FILE" || true
-        mv "$TMP_FILE" "$MISE_CONFIG"
+        replace_config "$TMP_FILE"
       fi
     fi
   else
     if [ -f "$MISE_CONFIG" ] && grep -Fq "$GLOB_PATH" "$MISE_CONFIG"; then
       log "Already present in $MISE_CONFIG"
+    elif [ -f "$MISE_CONFIG" ] && ! can_edit_config "$MISE_CONFIG"; then
+      printf 'Error: cannot safely edit %s. Add this entry to task_config.includes yourself:\n  "%s"\n' \
+        "$MISE_CONFIG" "$GLOB_PATH" >&2
+      exit 1
     else
       log "Include '$GLOB_PATH' in $MISE_CONFIG"
       if [ "$DRY_RUN" -eq 0 ]; then
@@ -239,7 +269,7 @@ if [ "$DO_MISE" -eq 1 ]; then
               }
             }
           ' "$MISE_CONFIG" > "$TMP_FILE"
-          mv "$TMP_FILE" "$MISE_CONFIG"
+          replace_config "$TMP_FILE"
         fi
       fi
     fi

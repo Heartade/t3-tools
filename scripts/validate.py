@@ -134,6 +134,14 @@ def run_tool_tests() -> List[str]:
     return errors
 
 
+def run_script_tests() -> List[str]:
+    print("Running tests for scripts ...")
+    proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "scripts" / "tests"), "-v"]
+    )
+    return [] if proc.returncode == 0 else [f"scripts: unit tests failed (exit {proc.returncode})"]
+
+
 def validate_posix_scripts() -> List[str]:
     errors: List[str] = []
     posix_scripts = [ROOT / "bin" / "t3-tools", ROOT / "scripts" / "install.sh"]
@@ -162,6 +170,7 @@ def main() -> int:
     errors.extend(validate_tool_tasks())
     errors.extend(validate_posix_scripts())
     errors.extend(run_tool_tests())
+    errors.extend(run_script_tests())
 
     if errors:
         print("\nValidation FAILED:", file=sys.stderr)
