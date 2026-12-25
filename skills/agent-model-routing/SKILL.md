@@ -109,6 +109,6 @@ Quota: Claude weekly pace slack +3. Codex weekly −4 with 22% left. Antigravity
 
 ## Rules
 
-- Never read raw `%T3CODE_HOME%/caches/*.json` or the profile file directly. Use `t3-tools route` and `t3-tools usage` (see the `t3-usage` skill).
+- Never read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) or the profile file directly. Use `t3-tools route` and `t3-tools usage` (see the `t3-usage` skill).
 - The profile holds plan names, prices, and ratings only: never record account ids, emails, or tokens in it.
 - If `warnings` says the profile review is old, ask the user once whether their plans are still current.

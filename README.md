@@ -76,7 +76,7 @@ This repo supports three composable ways to expose tools to agents across arbitr
 | --- | --- | --- | --- |
 | **1. `t3-tools` launcher on `PATH`** (recommended default) | `t3-tools usage summary --hourly` | `-InstallBin` / `--bin` | Shortest ergonomic CLI; works from any directory & scheduler; always uses this repo's `mise` runtimes; preserves caller CWD |
 | **2. Global `mise` task include** (`~/.config/mise/config.toml`) | `mise run t3-tools:usage:summary -- --hourly` | `-InstallMiseGlobal` / `--mise-global` | Native `mise` workflow across every workspace without an extra wrapper; each task declares its own `tools` & `{{ config_root }}` |
-| **3. Agent Skills** (`~/.agents/skills/` + detected `~/.claude/skills/`, `~/.codex/skills/`, `~/.gemini/config/skills/`) | Agents auto-discover `t3-usage` skill | `-InstallSkills` / `--skills` | Teaches agents *when* and *how* to invoke the CLI (flags, privacy guarantees, cache-freshness caveats) without repeating prompts |
+| **3. Agent Skills** (`~/.agents/skills/` + detected `~/.claude/skills/`, `~/.codex/skills/`, `~/.gemini/config/skills/`) | Agents auto-discover installed skills (`t3-usage`, `agent-model-routing`) | `-InstallSkills` / `--skills` | Teaches agents *when* and *how* to invoke the CLI (flags, privacy guarantees, cache-freshness caveats) without repeating prompts |
 
 Install examples (Windows PowerShell):
 

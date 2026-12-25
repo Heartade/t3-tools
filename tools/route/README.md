@@ -42,7 +42,7 @@ Location, first match wins:
 
 1. `--profile <path>` (relative paths resolve against `T3_TOOLS_CALLER_CWD`)
 2. `T3_TOOLS_ROUTE_PROFILE`
-3. `<t3-tools state dir>/route/profile.json`: `%LOCALAPPDATA%\t3-tools\route\profile.json` on Windows, `~/Library/Application Support/t3-tools/route/profile.json` on macOS, `${XDG_STATE_HOME:-~/.local/state}/t3-tools/route/profile.json` elsewhere (`T3_TOOLS_STATE_DIR` overrides the root)
+3. `<t3-tools state dir>/route/profile.json`: `%LOCALAPPDATA%\t3-tools\route\profile.json` on Windows, `~/Library/Application Support/t3-tools/route/profile.json` on macOS (unless `XDG_STATE_HOME` is set), `${XDG_STATE_HOME:-~/.local/state}/t3-tools/route/profile.json` on Linux (`T3_TOOLS_STATE_DIR` overrides the root)
 
 Every field is optional. Missing or invalid values are reported in `warnings` and treated as undefined.
 

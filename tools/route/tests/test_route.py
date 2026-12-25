@@ -375,5 +375,182 @@ class SetupTests(RouteTestCase):
         self.assertFalse(self.profile_path.exists())
 
 
+class CrossPlatformTests(RouteTestCase):
+    def test_default_state_root_macos_linux_and_windows(self) -> None:
+        base = self.root
+        fake_home = base / "home"
+        custom_xdg = base / "xdg-state"
+        win_local = base / "localappdata"
+        caller_dir = base / "caller"
+        host_path_cls = type(base)
+
+        with mock.patch.object(cli, "Path", host_path_cls), mock.patch.object(
+            host_path_cls, "home", return_value=fake_home
+        ):
+            # macOS default (no XDG_STATE_HOME)
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                cli.os, "name", "posix"
+            ), mock.patch.object(cli.sys, "platform", "darwin"):
+                self.assertEqual(
+                    cli.default_state_root(),
+                    fake_home / "Library" / "Application Support" / "t3-tools",
+                )
+
+            # macOS respects absolute XDG_STATE_HOME
+            with mock.patch.dict(
+                os.environ, {"XDG_STATE_HOME": str(custom_xdg)}, clear=True
+            ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(
+                cli.sys, "platform", "darwin"
+            ):
+                self.assertEqual(cli.default_state_root(), custom_xdg / "t3-tools")
+
+            # macOS ignores relative XDG_STATE_HOME per XDG spec
+            with mock.patch.dict(
+                os.environ, {"XDG_STATE_HOME": "relative/state"}, clear=True
+            ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(
+                cli.sys, "platform", "darwin"
+            ):
+                self.assertEqual(
+                    cli.default_state_root(),
+                    fake_home / "Library" / "Application Support" / "t3-tools",
+                )
+
+            # Linux default (no XDG_STATE_HOME)
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                cli.os, "name", "posix"
+            ), mock.patch.object(cli.sys, "platform", "linux"):
+                self.assertEqual(
+                    cli.default_state_root(),
+                    fake_home / ".local" / "state" / "t3-tools",
+                )
+
+            # Linux ignores relative XDG_STATE_HOME per XDG spec
+            with mock.patch.dict(
+                os.environ, {"XDG_STATE_HOME": "relative/state"}, clear=True
+            ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(
+                cli.sys, "platform", "linux"
+            ):
+                self.assertEqual(
+                    cli.default_state_root(),
+                    fake_home / ".local" / "state" / "t3-tools",
+                )
+
+            # Windows LOCALAPPDATA
+            with mock.patch.dict(
+                os.environ, {"LOCALAPPDATA": str(win_local)}, clear=True
+            ), mock.patch.object(cli.os, "name", "nt"):
+                self.assertEqual(cli.default_state_root(), win_local / "t3-tools")
+
+            # T3_TOOLS_STATE_DIR override resolves relative paths against T3_TOOLS_CALLER_CWD
+            with mock.patch.dict(
+                os.environ,
+                {"T3_TOOLS_STATE_DIR": "rel-state", "T3_TOOLS_CALLER_CWD": str(caller_dir)},
+                clear=True,
+            ):
+                self.assertEqual(cli.default_state_root(), caller_dir / "rel-state")
+
+    def test_relative_paths_resolve_against_caller_cwd(self) -> None:
+        caller_dir = self.root
+        with mock.patch.dict(os.environ, {"T3_TOOLS_CALLER_CWD": str(caller_dir)}, clear=False):
+            code, _, err = self.run_cli(
+                "plan", "set", "codex", "--profile", "rel/profile.json", "--t3-home", "t3", "--plan", "Plus"
+            )
+            self.assertEqual(code, 0, err)
+            rel_profile = caller_dir / "rel" / "profile.json"
+            self.assertTrue(rel_profile.is_file())
+
+            code, out, err = self.run_cli(
+                "inputs", "--profile", "rel/profile.json", "--t3-home", "t3",
+                "--usage-json", "usage.json", "--now", NOW, "--format", "json",
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["profile"]["path"], str(rel_profile))
+            codex = next(p for p in report["providers"] if p["id"] == "codex")
+            self.assertEqual(codex["plan"]["plan"], "Plus")
+
+    def test_global_flags_between_nested_subcommands(self) -> None:
+        code, _, err = self.run_cli(
+            "plan", "--profile", str(self.profile_path), "--t3-home", str(self.t3_home),
+            "set", "codex", "--plan", "Pro",
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = self.run_cli(
+            "plan", "--profile", str(self.profile_path), "show", "--format", "json"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["providers"]["codex"]["plan"], "Pro")
+
+        code, _, err = self.run_cli(
+            "model", "--profile", str(self.profile_path), "set", "codex", "codex-big", "--tier", "5"
+        )
+        self.assertEqual(code, 0, err)
+        saved = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["providers"]["codex"]["models"]["codex-big"]["tier"], 5)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_symlink_handling_for_profile_ancestors_and_caches(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+
+        # Dangling symlink at profile target
+        dangling_profile = self.root / "dangling-profile.json"
+        dangling_profile.symlink_to(outside / "missing.json")
+        self.assertEqual(self.run_cli("plan", "show", "--profile", str(dangling_profile))[0], 1)
+        self.assertEqual(self.run_cli("plan", "set", "codex", "--profile", str(dangling_profile), "--plan", "x")[0], 1)
+
+        # Symlinked ancestor directory when intermediate directory does not exist yet
+        linked_state = self.root / "linked-state"
+        linked_state.symlink_to(outside)
+        nested_profile = linked_state / "route" / "profile.json"
+        self.assertEqual(self.run_cli("plan", "set", "codex", "--profile", str(nested_profile), "--plan", "x")[0], 1)
+        self.assertFalse((outside / "route").exists())
+
+        # Dangling symlink for caches directory is reported as symlink refused (not missing)
+        bad_t3_home = self.root / "bad-t3"
+        bad_t3_home.mkdir()
+        (bad_t3_home / "caches").symlink_to(outside / "nonexistent-caches")
+        catalog, cat_err = cli.collect_model_catalog(bad_t3_home)
+        self.assertEqual(catalog, {})
+        self.assertEqual(cat_err, "cache_dir_symlink_refused")
+
+        # On macOS, /tmp is a symlink to /private/tmp; profiles directly under /tmp must be allowed
+        if cli.sys.platform == "darwin" and Path("/tmp").is_symlink():
+            self.assertFalse(cli.is_symlinked(Path("/tmp/nonexistent-t3-route-test.json")))
+            self.assertFalse(cli.is_symlinked(Path("/tmp/nonexistent-t3-route-dir/profile.json")))
+
+    def test_inputs_invokes_usage_subprocess_with_resolved_t3_home(self) -> None:
+        # Add usageLimits to claudeAgent.json so sibling t3_usage cache mode returns windows
+        claude_cache = self.t3_home / "caches" / "claudeAgent.json"
+        payload = json.loads(claude_cache.read_text(encoding="utf-8"))
+        payload["usageLimits"] = {
+            "checkedAt": "2026-12-25T03:00:00Z",
+            "windows": [
+                {
+                    "id": "seven_day",
+                    "kind": "weekly",
+                    "label": "Weekly",
+                    "usedPercent": 25.0,
+                    "resetsAt": "2026-12-28T15:00:00Z",
+                    "windowDurationMins": 10080,
+                }
+            ],
+        }
+        claude_cache.write_text(json.dumps(payload), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"T3_TOOLS_CALLER_CWD": str(self.root)}, clear=False):
+            code, out, err = self.run_cli(
+                "inputs", "--profile", "state/route/profile.json", "--t3-home", "t3",
+                "--source", "cache", "--now", NOW, "--format", "json",
+            )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertIsNone(report["quotaSource"]["error"])
+        self.assertEqual(report["quotaSource"]["source"], "cache")
+        claude = next(p for p in report["providers"] if p["id"] == "claudeAgent")
+        self.assertTrue(claude["subscriptionMetered"])
+        self.assertEqual(claude["quota"]["minRemainingPercent"], 75.0)
+
+
 if __name__ == "__main__":
     unittest.main()

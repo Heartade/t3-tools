@@ -5,8 +5,9 @@ Merges three sources into one report an agent can read in a single call:
 1. Live subscription quota from the sibling ``usage`` tool (``t3_usage show
    --format json``), enriched with pace figures (elapsed %, pace slack, near-limit).
 2. The models each provider offers, read from T3 Code's provider caches
-   (``%T3CODE_HOME%/caches/*.json``) through a strict whitelist: model id, name,
-   default flag, aliases, and option ids/values only.
+   (``T3CODE_HOME/caches/*.json``, defaulting to ``~/.t3/caches/*.json``)
+   through a strict whitelist: model id, name, default flag, aliases, and
+   option ids/values only.
 3. A user-maintained routing profile (subscription plan per provider, plus
    optional price, capacity weight, and per-model ratings) stored in the OS user
    state directory, outside Git.
@@ -81,7 +82,9 @@ def default_state_root() -> Path:
         return Path.home() / "AppData" / "Local" / "t3-tools"
     xdg_state = os.environ.get("XDG_STATE_HOME")
     if xdg_state:
-        return Path(xdg_state).expanduser() / "t3-tools"
+        xdg_path = Path(xdg_state).expanduser()
+        if xdg_path.is_absolute():
+            return xdg_path / "t3-tools"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "t3-tools"
     return Path.home() / ".local" / "state" / "t3-tools"
@@ -101,9 +104,25 @@ def resolve_t3_home(explicit: Optional[str]) -> Path:
     return Path.home() / ".t3"
 
 
+_DARWIN_SYSTEM_SYMLINKS = ("/tmp", "/var", "/etc")
+
+
 def is_symlinked(path: Path) -> bool:
-    """Return True if the file or its containing directory is a symlink."""
-    return path.is_symlink() or path.parent.is_symlink()
+    """Return True if the file or its nearest existing parent directory is a symlink.
+
+    On macOS, top-level OS symlinks (``/tmp``, ``/var``, ``/etc`` -> ``/private/...``)
+    are allowed as parent directories so paths like ``/tmp/profile.json`` work.
+    """
+    if path.is_symlink():
+        return True
+    cur = path.parent
+    while cur != cur.parent and not cur.exists() and not cur.is_symlink():
+        cur = cur.parent
+    if not cur.is_symlink():
+        return False
+    if sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +134,7 @@ def parse_iso(value: Any) -> Optional[datetime]:
     if not isinstance(value, str) or not value:
         return None
     text = value.strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
@@ -284,6 +303,8 @@ def save_profile(path: Path, profile: Dict[str, Any], today: date) -> None:
     if is_symlinked(path):
         raise ValueError(f"Refusing to write routing profile through a symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if is_symlinked(path):
+        raise ValueError(f"Refusing to write routing profile through a symlink: {path}")
     payload = json.dumps(serialize_profile(profile, today), ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".profile-", suffix=".json", dir=str(path.parent))
     try:
@@ -479,10 +500,10 @@ def summarize_model(model: Dict[str, Any]) -> Dict[str, Any]:
 
 def collect_model_catalog(t3_home: Path) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
     caches = t3_home / "caches"
-    if not caches.is_dir():
-        return {}, "cache_dir_missing"
     if caches.is_symlink():
         return {}, "cache_dir_symlink_refused"
+    if not caches.is_dir():
+        return {}, "cache_dir_missing"
     catalog: Dict[str, Dict[str, Any]] = {}
     for entry in sorted(caches.glob("*.json")):
         if entry.name in IGNORED_CACHE_FILES or entry.name.startswith(IGNORED_CACHE_PREFIXES):
@@ -919,6 +940,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_report_arguments(setup)
 
     plan = sub.add_parser("plan", help="Show or edit subscription plans per provider")
+    add_common_arguments(plan, suppress_defaults=True)
     plan_sub = plan.add_subparsers(dest="plan_command", required=True)
     plan_show = plan_sub.add_parser("show", help="Show the routing profile")
     add_common_arguments(plan_show, suppress_defaults=True)
@@ -937,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_unset.add_argument("--format", choices=("text", "json"), default="text")
 
     model = sub.add_parser("model", help="Edit optional per-model ratings")
+    add_common_arguments(model, suppress_defaults=True)
     model_sub = model.add_subparsers(dest="model_command", required=True)
     model_set = model_sub.add_parser("set", help=f"Set rating fields for a model ('{CLEAR}' clears a field)")
     add_common_arguments(model_set, suppress_defaults=True)
