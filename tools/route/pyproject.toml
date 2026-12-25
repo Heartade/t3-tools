@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t3-tools-route"
+version = "0.1.0"
+description = "Routing inputs (quota, plans, models) for choosing where to delegate agent work"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+t3-route = "t3_route.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

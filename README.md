@@ -9,12 +9,14 @@ Personal monorepo of CLI tools (`tools/`) and Agent Skills (`skills/`) orchestra
 | Toolset | Description | `mise` tasks | Docs |
 | --- | --- | --- | --- |
 | `usage` | Track T3 Code subscription usage limits (hourly local JSONL logs + daily Markdown/JSON summaries) | `t3-tools:usage`, `t3-tools:usage:show`, `t3-tools:usage:record`, `t3-tools:usage:summary`, `t3-tools:usage:test` | [tools/usage/README.md](tools/usage/README.md) |
+| `route` | Routing inputs for delegating agent work: quota with pace, subscription plans per provider, available models; interactive plan setup | `t3-tools:route`, `t3-tools:route:inputs`, `t3-tools:route:setup`, `t3-tools:route:plan`, `t3-tools:route:model`, `t3-tools:route:test` | [tools/route/README.md](tools/route/README.md) |
 
 ### Skills
 
 | Skill | Purpose | File |
 | --- | --- | --- |
 | `t3-usage` | Guides agents on checking current T3 subscription usage limits, recording hourly snapshots, and generating daily summaries | [skills/t3-usage/SKILL.md](skills/t3-usage/SKILL.md) |
+| `agent-model-routing` | Guides agents on choosing provider, model, and effort before delegating to subagents (via `t3-tools route inputs`), and on asking the user when a plan is unknown or confidence is low | [skills/agent-model-routing/SKILL.md](skills/agent-model-routing/SKILL.md) |
 
 ## Prerequisites & Setup
 
@@ -61,6 +63,8 @@ t3-tools usage show
 t3-tools usage record
 t3-tools usage summary --hourly
 t3-tools usage summary --date 2026-12-22 --format json
+t3-tools route inputs
+t3-tools route setup        # interactive plan setup (needs a terminal)
 t3-tools validate
 ```
 

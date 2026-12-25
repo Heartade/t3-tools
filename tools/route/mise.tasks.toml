@@ -1,0 +1,47 @@
+["t3-tools:route"]
+description = "Agent routing inputs CLI (subcommands: inputs, setup, plan, model)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route"
+
+["t3-tools:route:inputs"]
+description = "Print merged quota, subscription plans, and models for choosing where to delegate"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route inputs"
+
+["t3-tools:route:setup"]
+description = "Interactively record subscription plans (and optional model ratings)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route setup"
+
+["t3-tools:route:plan"]
+description = "Show or edit subscription plans per provider (show, set, unset)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route plan"
+
+["t3-tools:route:model"]
+description = "Edit optional per-model ratings (set, unset)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route model"
+
+["t3-tools:route:test"]
+description = "Run unit tests for the route tool"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src", T3_ROUTE_DIR = "{{ config_root }}" }
+run = '''python -c "import os, sys, unittest; r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover(os.path.join(os.environ['T3_ROUTE_DIR'], 'tests'))); sys.exit(0 if r.wasSuccessful() else 1)"'''
