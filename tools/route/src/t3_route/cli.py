@@ -367,9 +367,12 @@ def fetch_usage_snapshot(args: argparse.Namespace) -> Tuple[Optional[Dict[str, A
         cmd += ["--t3-home", str(resolve_t3_home(args.t3_home))]
     if args.include_disabled:
         cmd.append("--include-disabled")
+    if args.refresh:
+        cmd += ["--refresh", args.refresh]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=150 if args.refresh else 60, env=env
         )
     except subprocess.TimeoutExpired:
         return None, "usage_timeout"
@@ -442,7 +445,7 @@ def summarize_quota(provider: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         "nearLimitWindows": [w["id"] for w in windows if w["nearLimit"]],
         "windows": windows,
     }
-    for key in ("resetCredits", "needsUsageAccess", "unavailableReason"):
+    for key in ("resetCredits", "needsUsageAccess", "unavailableReason", "refreshed", "refreshError"):
         if provider.get(key) is not None:
             summary[key] = provider[key]
     return summary
@@ -916,6 +919,8 @@ def add_report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES,
                         help=f"Quota older than this is marked stale (default: {int(DEFAULT_STALE_MINUTES)})")
     parser.add_argument("--include-disabled", action="store_true", help="Include disabled providers")
+    parser.add_argument("--refresh", nargs="?", const="stale", choices=("stale", "all"),
+                        help="Query quota live via the claude/codex/agy CLIs: stale providers only (default) or all")
     parser.add_argument("--models", choices=("summary", "full", "none"), default="summary",
                         help="Model detail: summary (id, name, default, effort levels), full (all options), none")
     parser.add_argument("--usage-json", help="Read quota from this `usage show --format json` file ('-' = stdin)")

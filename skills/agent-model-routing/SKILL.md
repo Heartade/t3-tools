@@ -17,8 +17,11 @@ Pick the **cheapest model that can do the task well**, on the **provider with th
 ```sh
 t3-tools route inputs                  # compact Markdown: plans, quota, pace, models, open questions
 t3-tools route inputs --format json    # same data for programmatic use (add --models full for every option)
+t3-tools route inputs --refresh        # re-read stale quota live through the claude / codex / agy CLIs
 # without the launcher: mise run t3-tools:route:inputs -- --format json
 ```
+
+**Refresh stale quota before using it.** If any provider you might route to shows `stale: true` (or "(stale)" in the data age, or a stale-quota warning), run the command again with `--refresh`. It queries only the stale providers, runs no model, and is not saved, so keep using that output for this decision. If a provider then has `refreshError` (e.g. its CLI is missing or signed out), treat its old numbers as stale and say so.
 
 The report gives, per provider:
 
@@ -66,7 +69,7 @@ Among the rest:
 1. **Pace slack** (`paceSlackPercent`, already computed): positive means under-used for this point in the window. Use the minimum across the candidate's weekly windows. A `notStarted` window counts as fully available.
 2. **Plan capacity**: the same % is worth more on a bigger plan. Estimate relative capacity from the plan names with your own knowledge; a user-set `capacityWeight` overrides your estimate. Plan `none` means no subscription: treat its capacity as small and avoid paying per use unless asked. Plan `local` means free, but limited by the user's hardware.
 3. **Use-it-or-lose-it**: a weekly window resetting within ~24 h with a lot remaining is the best place for heavy work.
-4. **Stale data** (`stale: true`): the numbers are optimistic. Prefer fresh providers when it is close.
+4. **Stale data** (`stale: true`): refresh it first (step 1). If it stays stale, the numbers are optimistic, so prefer fresh providers when it is close.
 
 ## 5. Choose, or ask when confidence is very low
 
