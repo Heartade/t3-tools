@@ -15,6 +15,7 @@ Providers whose plan is unknown are listed under `needsUserInput` together with 
 
 ```sh
 t3-tools route inputs                         # Markdown summary
+t3-tools route inputs --refresh               # re-read stale quota through the provider CLIs
 t3-tools route inputs --format json           # JSON (models: id, name, default, effort levels)
 t3-tools route inputs --format json --models full   # every model option
 t3-tools route inputs --models none           # plans and quota only
