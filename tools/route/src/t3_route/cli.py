@@ -12,6 +12,10 @@ Merges three sources into one report an agent can read in a single call:
    optional price, capacity weight, and per-model ratings) stored in the OS user
    state directory, outside Git.
 
+4. A shared outcome log (``route outcome``): quota spent and a 1-5 rating for past
+   delegations per provider/model, from every machine that writes to the same
+   outcome directory.
+
 Every profile field is optional. When a provider's plan is unknown the report
 lists it under ``needsUserInput`` so the agent can ask the user and record the
 answer with ``t3-tools route plan set``.
@@ -22,7 +26,7 @@ workspace IDs.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import re
@@ -31,6 +35,9 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+from t3_route import outcomes
+from t3_route.outcomes import is_symlinked
 
 SCHEMA_VERSION = 1
 PROFILE_SCHEMA_VERSION = 1
@@ -44,6 +51,8 @@ LONG_WINDOW_MINUTES = 24 * 60
 # unless it has also used more than this share: heavy early use is a real signal.
 EARLY_WINDOW_PERCENT = 5.0
 CLEAR = "-"
+OUTCOME_GROUP_LIMIT = 40
+OUTCOME_MARKDOWN_ROWS = 15
 
 IGNORED_CACHE_FILES = {"codex-local-probe.json"}
 IGNORED_CACHE_PREFIXES = ("acp-",)
@@ -102,32 +111,27 @@ def resolve_profile_path(explicit: Optional[str]) -> Path:
     return default_state_root() / "route" / "profile.json"
 
 
+def route_state_dir() -> Path:
+    return default_state_root() / "route"
+
+
+def resolve_outcomes_dir(explicit: Optional[str], profile: Dict[str, Any]) -> Tuple[Path, str]:
+    """Return (directory, source). Point it at a synced folder to share outcomes across machines."""
+    if explicit:
+        return resolve_user_path(explicit), "flag"
+    env = os.environ.get("T3_TOOLS_ROUTE_OUTCOMES_DIR")
+    if env:
+        return resolve_user_path(env), "env"
+    if profile.get("outcomesDir"):
+        return Path(profile["outcomesDir"]).expanduser(), "profile"
+    return route_state_dir() / "outcomes", "default"
+
+
 def resolve_t3_home(explicit: Optional[str]) -> Path:
     raw = explicit or os.environ.get("T3CODE_HOME")
     if raw:
         return resolve_user_path(raw)
     return Path.home() / ".t3"
-
-
-_DARWIN_SYSTEM_SYMLINKS = ("/tmp", "/var", "/etc")
-
-
-def is_symlinked(path: Path) -> bool:
-    """Return True if the file or its nearest existing parent directory is a symlink.
-
-    On macOS, top-level OS symlinks (``/tmp``, ``/var``, ``/etc`` -> ``/private/...``)
-    are allowed as parent directories so paths like ``/tmp/profile.json`` work.
-    """
-    if path.is_symlink():
-        return True
-    cur = path.parent
-    while cur != cur.parent and not cur.exists() and not cur.is_symlink():
-        cur = cur.parent
-    if not cur.is_symlink():
-        return False
-    if sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS:
-        return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +208,7 @@ def clean_windows(value: Any) -> Optional[List[str]]:
 
 
 def empty_profile() -> Dict[str, Any]:
-    return {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": None, "providers": {}}
+    return {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": None, "outcomesDir": None, "providers": {}}
 
 
 def normalize_profile(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
@@ -221,6 +225,8 @@ def normalize_profile(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
             profile["reviewedAt"] = date.fromisoformat(reviewed).isoformat()
         except ValueError:
             warnings.append(f"profile reviewedAt is not YYYY-MM-DD: {reviewed!r}")
+
+    profile["outcomesDir"] = clean_str(raw.get("outcomesDir"))
 
     providers = raw.get("providers")
     if providers is None:
@@ -297,11 +303,11 @@ def serialize_profile(profile: Dict[str, Any], today: date) -> Dict[str, Any]:
         cleaned = compact(entry)
         if cleaned:
             providers[provider_id] = cleaned
-    return {
-        "schemaVersion": PROFILE_SCHEMA_VERSION,
-        "reviewedAt": today.isoformat(),
-        "providers": providers,
-    }
+    out: Dict[str, Any] = {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": today.isoformat()}
+    if profile.get("outcomesDir"):
+        out["outcomesDir"] = profile["outcomesDir"]
+    out["providers"] = providers
+    return out
 
 
 def save_profile(path: Path, profile: Dict[str, Any], today: date) -> None:
@@ -643,6 +649,8 @@ def build_report(
     include_disabled: bool = False,
     review_stale_days: int = DEFAULT_REVIEW_STALE_DAYS,
     models_detail: str = "summary",
+    outcome_records: Optional[List[Dict[str, Any]]] = None,
+    outcome_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     warnings: List[str] = list(profile_warnings)
     needs_input: List[Dict[str, Any]] = []
@@ -758,6 +766,11 @@ def build_report(
             "longWindowFloorPercent": LONG_WINDOW_FLOOR_PERCENT,
         },
         "providers": providers,
+        "outcomes": {
+            **(outcome_info or {}),
+            "records": len(outcome_records or []),
+            "groups": outcomes.summarize(outcome_records or [])[:OUTCOME_GROUP_LIMIT],
+        },
         "needsUserInput": needs_input,
         "warnings": warnings,
     }
@@ -827,6 +840,14 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             title = p["label"] + (f" · {pool or 'pool unknown'}" if pools else "")
             lines.append(f"- {title}: " + ", ".join(members))
     lines.append("")
+    groups = (report.get("outcomes") or {}).get("groups") or []
+    if groups:
+        lines.append(f"## Past outcomes ({report['outcomes']['records']} records; "
+                     "spend is the median quota used per run, an upper bound)")
+        lines.extend(render_outcome_table(groups[:OUTCOME_MARKDOWN_ROWS]))
+        if len(groups) > OUTCOME_MARKDOWN_ROWS:
+            lines.append(f"\n{len(groups) - OUTCOME_MARKDOWN_ROWS} more in `t3-tools route outcome stats`.")
+        lines.append("")
     if report["needsUserInput"]:
         lines.append("## Needs user input")
         for item in report["needsUserInput"]:
@@ -837,6 +858,33 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
         lines.extend(f"- {w}" for w in report["warnings"])
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def render_outcome_table(groups: List[Dict[str, Any]]) -> List[str]:
+    lines = ["| Provider / model | Class | Runs | Avg rating | Verdicts | Median spend | Efforts |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
+    for g in groups:
+        lines.append(
+            f"| `{g['provider']}` / `{g['model']}` | {g['taskClass'] or '—'} | {g['runs']} | "
+            f"{g['avgRating']:.1f} | {outcomes.format_verdicts(g['verdicts'])} | "
+            f"{outcomes.format_spend(g['medianSpend'])} | {', '.join(g['efforts']) or '—'} |"
+        )
+    return lines
+
+
+def render_outcome_list(records: List[Dict[str, Any]]) -> str:
+    if not records:
+        return "No outcomes recorded.\n"
+    lines = ["| Recorded | Provider / model | Effort | Class | Rating | Verdict | Spend | Task |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for r in records:
+        spend = outcomes.format_spend(r["spend"], "deltaPercent") if r["spendMeasured"] else (r["spendNote"] or "not measured")
+        lines.append(
+            f"| {r['recordedAt'][:16]} | `{r['provider']}` / `{r['model']}` | {r['effort'] or '—'} | "
+            f"{r['taskClass'] or '—'} | {r['rating']} | {r['verdict'] or '—'} | {spend} | "
+            f"{(r['task'] or '').replace('|', '/')} |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def render_profile_markdown(profile: Dict[str, Any], path: Path, exists: bool) -> str:
@@ -1011,6 +1059,12 @@ def add_common_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: 
         default=default_none,
         help="T3 Code data directory (default: T3CODE_HOME or ~/.t3)",
     )
+    parser.add_argument(
+        "--outcomes-dir",
+        default=default_none,
+        help="Shared outcome log directory (default: T3_TOOLS_ROUTE_OUTCOMES_DIR, the profile's "
+             "outcomesDir, or <state dir>/route/outcomes)",
+    )
 
 
 def add_report_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1027,6 +1081,26 @@ def add_report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--models", choices=("summary", "full", "none"), default="summary",
                         help="Model detail: summary (id, name, default, effort levels), full (all options), none")
     parser.add_argument("--usage-json", help="Read quota from this `usage show --format json` file ('-' = stdin)")
+    parser.add_argument("--now", help=argparse.SUPPRESS)
+
+
+def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
+    """Quota read for `outcome start/finish`: live by default, since spend is a difference."""
+    parser.add_argument("--source", choices=("auto", "cli", "cache"), default="auto", help=argparse.SUPPRESS)
+    parser.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES, help=argparse.SUPPRESS)
+    parser.add_argument("--no-refresh", dest="refresh", action="store_const", const=None, default="all",
+                        help="Use cached quota (spend is then recorded as not measured)")
+    parser.add_argument("--usage-json", help=argparse.SUPPRESS)
+    parser.add_argument("--now", help=argparse.SUPPRESS)
+    parser.set_defaults(include_disabled=True)
+
+
+def add_outcome_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--provider", help="Only this providerInstanceId")
+    parser.add_argument("--model", help="Only this model id")
+    parser.add_argument("--task-class", choices=outcomes.TASK_CLASSES, help="Only this task class")
+    parser.add_argument("--days", type=float, help="Only records from the last N days")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--now", help=argparse.SUPPRESS)
 
 
@@ -1083,6 +1157,65 @@ def build_parser() -> argparse.ArgumentParser:
     model_unset.add_argument("provider")
     model_unset.add_argument("model")
     model_unset.add_argument("--format", choices=("text", "json"), default="text")
+
+    outcome = sub.add_parser("outcome", help="Record and read delegation outcomes (quota spent, 1-5 rating)")
+    add_common_arguments(outcome, suppress_defaults=True)
+    outcome_sub = outcome.add_subparsers(dest="outcome_command", required=True)
+
+    def outcome_parser(name: str, help_text: str) -> argparse.ArgumentParser:
+        child = outcome_sub.add_parser(name, help=help_text)
+        add_common_arguments(child, suppress_defaults=True)
+        return child
+
+    start = outcome_parser("start", "Snapshot quota before a delegation; prints an outcome id")
+    start.add_argument("provider", help="providerInstanceId the child runs on")
+    start.add_argument("model", help="Model id the child runs")
+    start.add_argument("--effort", help="Effort option value, e.g. medium")
+    start.add_argument("--task-class", choices=outcomes.TASK_CLASSES)
+    start.add_argument("--task", help=f"One-line task summary, no secrets or names (max {outcomes.TASK_MAX_CHARS} chars)")
+    start.add_argument("--format", choices=("text", "json"), default="text")
+    add_snapshot_arguments(start)
+
+    finish = outcome_parser("finish", "Rate a started delegation and record the quota it spent")
+    finish.add_argument("id", help="Outcome id printed by `outcome start`")
+    finish.add_argument("--rating", type=int, choices=range(1, 6), required=True, metavar="1-5",
+                        help="Quality of the result: 1 unusable, 3 usable with fixes, 5 excellent")
+    finish.add_argument("--verdict", choices=outcomes.VERDICTS,
+                        help="Fit for this task: too-expensive (a cheaper pick would do), adequate, too-weak")
+    finish.add_argument("--notes", help=f"Optional one-line notes (max {outcomes.NOTES_MAX_CHARS} chars)")
+    finish.add_argument("--format", choices=("text", "json"), default="text")
+    add_snapshot_arguments(finish)
+
+    cancel = outcome_parser("cancel", "Drop a started delegation without recording it")
+    cancel.add_argument("id")
+    cancel.add_argument("--format", choices=("text", "json"), default="text")
+
+    add = outcome_parser("add", "Record an outcome without a start snapshot")
+    add.add_argument("provider")
+    add.add_argument("model")
+    add.add_argument("--rating", type=int, choices=range(1, 6), required=True, metavar="1-5")
+    add.add_argument("--verdict", choices=outcomes.VERDICTS)
+    add.add_argument("--effort")
+    add.add_argument("--task-class", choices=outcomes.TASK_CLASSES)
+    add.add_argument("--task")
+    add.add_argument("--notes")
+    add.add_argument("--spent", help="Quota used, as window=percent pairs, e.g. seven_day=3,five_hour=12")
+    add.add_argument("--format", choices=("text", "json"), default="text")
+    add.add_argument("--now", help=argparse.SUPPRESS)
+
+    pending = outcome_parser("pending", "List started, unfinished delegations on this machine")
+    pending.add_argument("--format", choices=("markdown", "json"), default="markdown")
+
+    listing = outcome_parser("list", "List recorded outcomes, newest first")
+    add_outcome_filters(listing)
+    listing.add_argument("--limit", type=int, default=20, help="Most records to show (default: 20; 0 = all)")
+
+    stats = outcome_parser("stats", "Average rating, verdicts, and median spend per provider/model/task class")
+    add_outcome_filters(stats)
+
+    where = outcome_parser("dir", f"Show the outcome directory, or save one in the profile ('{CLEAR}' clears)")
+    where.add_argument("path", nargs="?", help="Directory to store outcomes in, e.g. a synced folder")
+    where.add_argument("--format", choices=("text", "json"), default="text")
     return parser
 
 
@@ -1101,9 +1234,12 @@ def gather_report(args: argparse.Namespace, profile_path: Path) -> Tuple[Dict[st
     now = resolve_now(args)
     usage, usage_error = fetch_usage_snapshot(args)
     catalog, catalog_error = collect_model_catalog(resolve_t3_home(args.t3_home))
+    outcomes_dir, source = resolve_outcomes_dir(args.outcomes_dir, profile)
+    records, outcome_warnings = outcomes.read_records(outcomes_dir)
     report = build_report(
-        profile, profile_path, exists, profile_warnings, usage, usage_error, catalog, catalog_error,
-        now, include_disabled=args.include_disabled, models_detail=args.models,
+        profile, profile_path, exists, profile_warnings + outcome_warnings, usage, usage_error, catalog,
+        catalog_error, now, include_disabled=args.include_disabled, models_detail=args.models,
+        outcome_records=records, outcome_info={"dir": str(outcomes_dir), "dirSource": source},
     )
     return report, profile
 
@@ -1219,6 +1355,217 @@ def run_command(args: argparse.Namespace) -> int:
                         {"removed": removed, "path": str(profile_path), "provider": args.provider,
                          "model": args.model})
             return 0
+
+    if args.command == "outcome":
+        return run_outcome(args, profile, profile_path, today)
+
+    return 2
+
+
+# ---------------------------------------------------------------------------
+# `route outcome`
+# ---------------------------------------------------------------------------
+
+
+def usage_provider(usage: Optional[Dict[str, Any]], provider_id: str) -> Optional[Dict[str, Any]]:
+    for item in (usage or {}).get("providers") or []:
+        if isinstance(item, dict) and item.get("id") == provider_id:
+            return item
+    return None
+
+
+def model_quota_windows(
+    provider: Dict[str, Any], provider_id: str, model: str, profile: Dict[str, Any], now: datetime
+) -> Optional[List[str]]:
+    """The windows a model draws from, as `inputs` assigns them (None = all windows)."""
+    rating = ((profile["providers"].get(provider_id) or {}).get("models") or {}).get(model)
+    item: Dict[str, Any] = {"id": model, "rating": rating}
+    assign_quota_windows(item, summarize_quota(provider, now))
+    return item.get("quotaWindows")
+
+
+def parse_spent_arg(value: str) -> List[Dict[str, Any]]:
+    spend = []
+    for part in value.split(","):
+        window, sep, number = part.strip().partition("=")
+        try:
+            delta = float(number.strip().rstrip("%")) if sep else None
+        except ValueError:
+            delta = None
+        if not window.strip() or delta is None or delta < 0:
+            raise UsageError(f"--spent takes window=percent pairs, e.g. seven_day=3,five_hour=12: {value!r}")
+        spend.append({"window": window.strip(), "label": None, "deltaPercent": delta})
+    return spend
+
+
+def outcome_text_args(args: argparse.Namespace) -> Dict[str, Any]:
+    return {
+        "effort": outcomes.clean_token(getattr(args, "effort", None), 40),
+        "task_class": getattr(args, "task_class", None),
+        "task": outcomes.clean_text(getattr(args, "task", None), outcomes.TASK_MAX_CHARS),
+    }
+
+
+def describe_record(record: Dict[str, Any]) -> str:
+    spend = (outcomes.format_spend(record["spend"], "deltaPercent") if record["spendMeasured"]
+             else f"spend not measured ({record['spendNote'] or 'no data'})")
+    return (f"Recorded {record['provider']}/{record['model']}: rating {record['rating']}"
+            f"{', ' + record['verdict'] if record['verdict'] else ''}; {spend}")
+
+
+def run_outcome(args: argparse.Namespace, profile: Dict[str, Any], profile_path: Path, today: date) -> int:
+    outcomes_dir, source = resolve_outcomes_dir(args.outcomes_dir, profile)
+    pending_dir = route_state_dir() / "pending"
+    command = args.outcome_command
+    if command in ("finish", "cancel") and not outcomes.ID_PATTERN.match(args.id):
+        raise UsageError(f"not an outcome id: {args.id!r} (use the id `outcome start` printed)")
+
+    if command == "dir":
+        if args.path is not None:
+            profile["outcomesDir"] = None if args.path == CLEAR else str(resolve_user_path(args.path).resolve())
+            save_profile(profile_path, profile, today)
+            outcomes_dir, source = resolve_outcomes_dir(args.outcomes_dir, profile)
+            if source in ("flag", "env") and profile["outcomesDir"]:
+                print(f"warning: {source} overrides the saved directory", file=sys.stderr)
+        records, warnings = outcomes.read_records(outcomes_dir)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        payload = {"dir": str(outcomes_dir), "source": source, "records": len(records),
+                   "machine": outcomes.machine_id(route_state_dir())}
+        emit_change(args, f"Outcome directory: {outcomes_dir} ({source}); {len(records)} records; "
+                          f"this machine writes {payload['machine']}.jsonl", payload)
+        return 0
+
+    if command == "start":
+        now = resolve_now(args)
+        usage, error = fetch_usage_snapshot(args)
+        provider = usage_provider(usage, args.provider)
+        text = outcome_text_args(args)
+        entry = {
+            "id": outcomes.new_id(),
+            "startedAt": now.isoformat(timespec="seconds"),
+            "provider": args.provider,
+            "model": args.model,
+            "effort": text["effort"],
+            "taskClass": text["task_class"],
+            "task": text["task"],
+            "live": bool(provider and provider.get("refreshed") is True),
+            "windows": outcomes.snapshot_windows(provider),
+            "snapshotError": error or (provider or {}).get("refreshError"),
+        }
+        outcomes.save_pending(pending_dir, entry)
+        note = "" if entry["live"] else " (quota not read live; spend will not be measured)"
+        emit_change(args, f"{entry['id']}{note}",
+                    {"id": entry["id"], "startedAt": entry["startedAt"], "liveQuota": entry["live"],
+                     "windows": [w["id"] for w in entry["windows"]], "snapshotError": entry["snapshotError"]})
+        return 0
+
+    if command == "cancel":
+        removed = outcomes.remove_pending(pending_dir, args.id)
+        emit_change(args, f"{'Cancelled' if removed else 'No pending outcome'} {args.id}",
+                    {"cancelled": removed, "id": args.id})
+        return 0
+
+    if command == "pending":
+        entries = outcomes.list_pending(pending_dir)
+        view = [{k: e.get(k) for k in ("id", "startedAt", "provider", "model", "effort", "taskClass", "task")}
+                for e in entries]
+        if args.format == "json":
+            print(json.dumps({"pending": view}, ensure_ascii=False, indent=2))
+        elif not view:
+            print("No pending outcomes.")
+        else:
+            for e in view:
+                print(f"- {e['id']} {e['startedAt']} {e['provider']}/{e['model']} {e.get('task') or ''}".rstrip())
+        return 0
+
+    machine = outcomes.machine_id(route_state_dir())
+    plan = (profile["providers"].get(getattr(args, "provider", "") or "") or {}).get("plan")
+
+    if command == "finish":
+        entry = outcomes.load_pending(pending_dir, args.id)
+        if entry is None:
+            raise UsageError(f"no pending outcome {args.id!r} on this machine; see `t3-tools route outcome pending`")
+        now = resolve_now(args)
+        provider_id, model = str(entry.get("provider")), str(entry.get("model"))
+        usage, error = fetch_usage_snapshot(args)
+        provider = usage_provider(usage, provider_id)
+        live = bool(provider and provider.get("refreshed") is True)
+        note = None
+        spend: List[Dict[str, Any]] = []
+        if not entry.get("live"):
+            note = "start_not_live"
+        elif not live:
+            note = "finish_not_live"
+        else:
+            windows = model_quota_windows(provider, provider_id, model, profile, now)
+            spend = outcomes.spend_between(entry.get("windows") or [], outcomes.snapshot_windows(provider), windows)
+            if not spend:
+                note = "no_matching_windows"
+        started = outcomes.parse_time(entry.get("startedAt"))
+        existing, _ = outcomes.read_records(outcomes_dir)
+        others = [e for e in outcomes.list_pending(pending_dir)
+                  if e.get("id") != args.id and e.get("provider") == provider_id]
+        concurrent = len(others) + outcomes.overlapping(
+            [r for r in existing if r["machine"] == machine], provider_id, started, now)
+        record = outcomes.build_record(
+            machine=machine, provider=provider_id, model=model, rating=args.rating, now=now,
+            effort=entry.get("effort"), task_class=entry.get("taskClass"),
+            task=entry.get("task"), verdict=args.verdict,
+            notes=outcomes.clean_text(args.notes, outcomes.NOTES_MAX_CHARS),
+            plan=(profile["providers"].get(provider_id) or {}).get("plan"),
+            started_at=entry.get("startedAt"), spend=spend, spend_measured=note is None,
+            spend_note=note, concurrent=concurrent, outcome_id=args.id,
+        )
+        path = outcomes.append_record(outcomes_dir, machine, record)
+        outcomes.remove_pending(pending_dir, args.id)
+        emit_change(args, describe_record(record), {"recorded": True, "path": str(path), "record": record})
+        return 0
+
+    if command == "add":
+        now = resolve_now(args)
+        spend = parse_spent_arg(args.spent) if args.spent else []
+        text = outcome_text_args(args)
+        record = outcomes.build_record(
+            machine=machine, provider=args.provider, model=args.model, rating=args.rating, now=now,
+            effort=text["effort"], task_class=text["task_class"], task=text["task"], verdict=args.verdict,
+            notes=outcomes.clean_text(args.notes, outcomes.NOTES_MAX_CHARS), plan=plan,
+            spend=spend, spend_measured=bool(spend), spend_note=None if spend else "not_reported",
+        )
+        path = outcomes.append_record(outcomes_dir, machine, record)
+        emit_change(args, describe_record(record), {"recorded": True, "path": str(path), "record": record})
+        return 0
+
+    if command in ("list", "stats"):
+        records, warnings = outcomes.read_records(outcomes_dir)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        since = None
+        if args.days is not None:
+            if args.days <= 0:
+                raise UsageError("--days must be positive")
+            since = resolve_now(args) - timedelta(days=args.days)
+        selected = outcomes.filter_records(records, provider=args.provider, model=args.model,
+                                           task_class=args.task_class, since=since)
+        if command == "list":
+            if args.limit < 0:
+                raise UsageError("--limit must be 0 or more")
+            newest = list(reversed(selected))[: args.limit or None]
+            if args.format == "json":
+                print(json.dumps({"dir": str(outcomes_dir), "total": len(selected), "records": newest},
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(render_outcome_list(newest), end="")
+            return 0
+        groups = outcomes.summarize(selected)
+        if args.format == "json":
+            print(json.dumps({"dir": str(outcomes_dir), "records": len(selected), "groups": groups},
+                             ensure_ascii=False, indent=2))
+        elif not groups:
+            print("No outcomes recorded.")
+        else:
+            print("\n".join(render_outcome_table(groups)))
+        return 0
 
     return 2
 
