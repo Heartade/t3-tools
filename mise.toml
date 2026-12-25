@@ -1,0 +1,18 @@
+[tools]
+python = "3.12"
+
+[task_config]
+includes = ["tools/*/mise.tasks.toml"]
+
+[tasks."t3-tools:list"]
+description = "List all available t3-tools tasks"
+quiet = true
+raw = true
+run = "mise tasks ls --no-header"
+
+[tasks."t3-tools:validate"]
+description = "Validate skills frontmatter, mise tasks, and run all tool tests"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+run = 'python "{{ config_root }}/scripts/validate.py"'

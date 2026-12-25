@@ -1,0 +1,333 @@
+"""Unit tests for t3_usage."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from t3_usage import cli
+
+
+def make_provider_cache(
+    *,
+    instance_id: str = "codex",
+    display_name: str = "Codex",
+    enabled: bool = True,
+    checked_at: str = "2026-12-22T01:00:00Z",
+    used_percent: float = 25.0,
+    resets_at: str = "2026-12-22T06:00:00Z",
+) -> dict:
+    return {
+        "instanceId": instance_id,
+        "driver": instance_id,
+        "displayName": display_name,
+        "enabled": enabled,
+        "installed": True,
+        "status": "ready",
+        "auth": {
+            "email": "secret-user@example.com",
+            "accessToken": "super-secret-token",
+            "refreshToken": "super-secret-refresh",
+            "workspaceId": "ws-private-12345",
+        },
+        "usageLimits": {
+            "checkedAt": checked_at,
+            "windows": [
+                {
+                    "id": "5h",
+                    "kind": "rolling",
+                    "label": "5h",
+                    "usedPercent": used_percent,
+                    "resetsAt": resets_at,
+                    "windowDurationMins": 300,
+                }
+            ],
+            "resetCredits": {
+                "availableCount": 2,
+                "nextExpiresAt": "2026-12-31T15:00:00Z",
+            },
+        },
+    }
+
+
+class TestUsageTool(unittest.TestCase):
+    def test_privacy_whitelist_strips_sensitive_fields(self) -> None:
+        raw = make_provider_cache()
+        now = datetime(2026, 12, 22, 10, 30, tzinfo=cli.KST)
+        rec = cli.sanitize_provider_record(raw, "codex", now, 90.0, {})
+        self.assertIsNotNone(rec)
+        serialized = json.dumps(rec, ensure_ascii=False)
+        for forbidden in ("secret-user@example.com", "super-secret-token", "super-secret-refresh", "ws-private-12345", '"auth"'):
+            self.assertNotIn(forbidden, serialized)
+        assert rec is not None
+        self.assertEqual(rec["ageMinutes"], 30.0)
+        self.assertFalse(rec["stale"])
+        self.assertEqual(rec["windows"][0]["remainingPercent"], 75.0)
+        self.assertEqual(rec["resetCredits"]["availableCount"], 2)
+
+    def test_collect_from_cache_ignores_non_provider_and_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_home = Path(tmp) / ".t3"
+            caches = t3_home / "caches"
+            caches.mkdir(parents=True)
+            (caches / "codex.json").write_text(json.dumps(make_provider_cache()), encoding="utf-8")
+            (caches / "claudeAgent.json").write_text(
+                json.dumps(make_provider_cache(instance_id="claudeAgent", display_name="Claude", enabled=False)),
+                encoding="utf-8",
+            )
+            (caches / "codex-local-probe.json").write_text(
+                json.dumps(make_provider_cache(instance_id="probe")),
+                encoding="utf-8",
+            )
+            (caches / "acp-temp.json").write_text(
+                json.dumps(make_provider_cache(instance_id="acp")),
+                encoding="utf-8",
+            )
+
+            now = datetime(2026, 12, 22, 10, 30, tzinfo=cli.KST)
+            providers, err = cli.collect_from_cache(t3_home, now, 90.0, {}, include_disabled=False)
+            self.assertIsNone(err)
+            self.assertEqual([p["id"] for p in providers], ["codex"])
+
+            providers_all, err = cli.collect_from_cache(t3_home, now, 90.0, {}, include_disabled=True)
+            self.assertIsNone(err)
+            self.assertEqual([p["id"] for p in providers_all], ["claudeAgent", "codex"])
+
+    def test_default_target_date_kst_0900_cutoff(self) -> None:
+        before_cutoff = datetime(2026, 12, 22, 8, 59, tzinfo=cli.KST)
+        at_cutoff = datetime(2026, 12, 22, 9, 0, tzinfo=cli.KST)
+        self.assertEqual(cli.default_target_date(before_cutoff), date(2026, 12, 21))
+        self.assertEqual(cli.default_target_date(at_cutoff), date(2026, 12, 22))
+
+    def test_diary_and_day_window_bounds(self) -> None:
+        target = date(2026, 12, 22)
+        d_start, d_end = cli.diary_window_bounds(target, "diary")
+        self.assertEqual(d_start, datetime(2026, 12, 22, 6, 0, tzinfo=cli.KST))
+        self.assertEqual(d_end, datetime(2026, 12, 23, 6, 0, tzinfo=cli.KST))
+
+        day_start, day_end = cli.diary_window_bounds(target, "day")
+        self.assertEqual(day_start, datetime(2026, 12, 22, 0, 0, tzinfo=cli.KST))
+        self.assertEqual(day_end, datetime(2026, 12, 23, 0, 0, tzinfo=cli.KST))
+
+    def test_summary_deduplicates_stale_checked_at_and_tracks_resets(self) -> None:
+        target = date(2026, 12, 22)
+        start, end = cli.diary_window_bounds(target, "diary")
+        snapshots = [
+            {
+                "recordedAt": "2026-12-22T09:00:00+09:00",
+                "source": "cache",
+                "providers": [
+                    {
+                        "id": "codex",
+                        "label": "Codex",
+                        "checkedAt": "2026-12-22T08:50:00+09:00",
+                        "ageMinutes": 10.0,
+                        "stale": False,
+                        "windows": [
+                            {"id": "5h", "label": "5h", "usedPercent": 20.0, "remainingPercent": 80.0, "resetsAt": "2026-12-22T12:00:00+09:00"}
+                        ],
+                    }
+                ],
+            },
+            # Repeated stale snapshot with identical checkedAt must not add consumption or refresh count.
+            {
+                "recordedAt": "2026-12-22T11:00:00+09:00",
+                "source": "cache",
+                "providers": [
+                    {
+                        "id": "codex",
+                        "label": "Codex",
+                        "checkedAt": "2026-12-22T08:50:00+09:00",
+                        "ageMinutes": 130.0,
+                        "stale": True,
+                        "windows": [
+                            {"id": "5h", "label": "5h", "usedPercent": 20.0, "remainingPercent": 80.0, "resetsAt": "2026-12-22T12:00:00+09:00"}
+                        ],
+                    }
+                ],
+            },
+            # Fresh update: used 20 -> 55 (+35%)
+            {
+                "recordedAt": "2026-12-22T11:30:00+09:00",
+                "source": "cache",
+                "providers": [
+                    {
+                        "id": "codex",
+                        "label": "Codex",
+                        "checkedAt": "2026-12-22T11:25:00+09:00",
+                        "ageMinutes": 5.0,
+                        "stale": False,
+                        "windows": [
+                            {"id": "5h", "label": "5h", "usedPercent": 55.0, "remainingPercent": 45.0, "resetsAt": "2026-12-22T12:00:00+09:00"}
+                        ],
+                    }
+                ],
+            },
+            # Window reset: resetsAt changed and used is 15 (+15%, total 50%, 1 reset)
+            {
+                "recordedAt": "2026-12-22T13:00:00+09:00",
+                "source": "cache",
+                "providers": [
+                    {
+                        "id": "codex",
+                        "label": "Codex",
+                        "checkedAt": "2026-12-22T12:55:00+09:00",
+                        "ageMinutes": 5.0,
+                        "stale": False,
+                        "windows": [
+                            {"id": "5h", "label": "5h", "usedPercent": 15.0, "remainingPercent": 85.0, "resetsAt": "2026-12-22T17:00:00+09:00"}
+                        ],
+                    }
+                ],
+            },
+        ]
+        summary = cli.summarize_snapshots(snapshots, target, "diary", start, end)
+        self.assertEqual(summary["snapshotCount"], 4)
+        self.assertEqual(summary["staleSnapshotCount"], 1)
+        win = summary["windows"][0]
+        self.assertEqual(win["startRemainingPercent"], 80.0)
+        self.assertEqual(win["minRemainingPercent"], 45.0)
+        self.assertEqual(win["endRemainingPercent"], 85.0)
+        self.assertEqual(win["estimatedConsumedPercent"], 50.0)
+        self.assertEqual(win["resetCount"], 1)
+        self.assertEqual(win["refreshCount"], 3)
+
+        md = cli.render_summary_markdown(summary, include_hourly=True)
+        self.assertIn("시간대별 잔여량", md)
+        self.assertIn("80%*", md)
+        self.assertIn("50% (리셋 1회)", md)
+
+    def test_cli_flags_work_before_and_after_subcommand_and_respect_caller_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            caller_dir = Path(tmp) / "other-workspace"
+            caller_dir.mkdir()
+            t3_home = caller_dir / "fake-t3"
+            (t3_home / "caches").mkdir(parents=True)
+            (t3_home / "caches" / "codex.json").write_text(
+                json.dumps(make_provider_cache(checked_at="2026-12-22T01:00:00Z")),
+                encoding="utf-8",
+            )
+            env = {
+                "T3_TOOLS_CALLER_CWD": str(caller_dir),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                # Flags AFTER subcommand (matching `mise run t3-tools:usage:record -- ...`)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = cli.main(
+                        [
+                            "record",
+                            "--source",
+                            "cache",
+                            "--t3-home",
+                            "fake-t3",
+                            "--log-dir",
+                            "rel-logs",
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                payload = json.loads(out.getvalue())
+                self.assertTrue(payload["recorded"])
+                recorded_path = Path(payload["path"])
+                self.assertTrue(recorded_path.is_file())
+                self.assertTrue(str(recorded_path).startswith(str(caller_dir / "rel-logs")))
+
+                # Flags BEFORE subcommand also work
+                out2 = io.StringIO()
+                with redirect_stdout(out2):
+                    rc2 = cli.main(
+                        [
+                            "--log-dir",
+                            "rel-logs",
+                            "summary",
+                            "--window",
+                            "day",
+                            "--date",
+                            datetime.now(cli.KST).date().isoformat(),
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                summ = json.loads(out2.getvalue())
+                self.assertEqual(summ["snapshotCount"], 1)
+
+    def test_log_dir_resolution_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            explicit = base / "explicit"
+            usage_dir = base / "usage-dir"
+            legacy_dir = base / "legacy-dir"
+            state_root = base / "state-root"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "T3_TOOLS_STATE_DIR": str(state_root),
+                    "AGENT_DIARY_USAGE_DIR": str(legacy_dir),
+                    "T3_TOOLS_USAGE_LOG_DIR": str(usage_dir),
+                },
+                clear=False,
+            ):
+                self.assertEqual(cli.resolve_log_dir(str(explicit)), explicit)
+                self.assertEqual(cli.resolve_log_dir(None), usage_dir)
+
+            with mock.patch.dict(
+                os.environ,
+                {"T3_TOOLS_STATE_DIR": str(state_root), "AGENT_DIARY_USAGE_DIR": str(legacy_dir)},
+                clear=False,
+            ):
+                os.environ.pop("T3_TOOLS_USAGE_LOG_DIR", None)
+                self.assertEqual(cli.resolve_log_dir(None), legacy_dir)
+
+            with mock.patch.dict(os.environ, {"T3_TOOLS_STATE_DIR": str(state_root)}, clear=False):
+                os.environ.pop("T3_TOOLS_USAGE_LOG_DIR", None)
+                os.environ.pop("AGENT_DIARY_USAGE_DIR", None)
+                self.assertEqual(cli.resolve_log_dir(None), state_root / "usage")
+
+    def test_skip_if_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_home = Path(tmp) / ".t3"
+            log_dir = Path(tmp) / "logs"
+            (t3_home / "caches").mkdir(parents=True)
+            (t3_home / "caches" / "codex.json").write_text(
+                json.dumps(make_provider_cache(checked_at="2026-12-22T01:00:00Z")),
+                encoding="utf-8",
+            )
+            out1 = io.StringIO()
+            with redirect_stdout(out1):
+                rc1 = cli.main(["record", "--source", "cache", "--t3-home", str(t3_home), "--log-dir", str(log_dir)])
+            self.assertEqual(rc1, 0)
+
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                rc2 = cli.main(
+                    [
+                        "record",
+                        "--source",
+                        "cache",
+                        "--t3-home",
+                        str(t3_home),
+                        "--log-dir",
+                        str(log_dir),
+                        "--skip-if-unchanged",
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            payload = json.loads(out2.getvalue())
+            self.assertFalse(payload["recorded"])
+            self.assertTrue(payload["skipped"])
+
+
+if __name__ == "__main__":
+    unittest.main()

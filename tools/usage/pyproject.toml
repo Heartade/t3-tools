@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t3-tools-usage"
+version = "0.1.0"
+description = "Hourly T3 Code subscription usage-limit logger and daily summary tool"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+t3-usage = "t3_usage.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

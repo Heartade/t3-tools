@@ -1,0 +1,97 @@
+# t3-tools
+
+Personal monorepo of CLI tools (`tools/`) and Agent Skills (`skills/`) orchestrated with [`mise`](https://mise.jdx.dev/).
+
+## Catalog
+
+### Tools
+
+| Toolset | Description | `mise` tasks | Docs |
+| --- | --- | --- | --- |
+| `usage` | Track T3 Code subscription usage limits (hourly local JSONL logs + daily Markdown/JSON summaries) | `t3-tools:usage`, `t3-tools:usage:show`, `t3-tools:usage:record`, `t3-tools:usage:summary`, `t3-tools:usage:test` | [tools/usage/README.md](tools/usage/README.md) |
+
+### Skills
+
+| Skill | Purpose | File |
+| --- | --- | --- |
+| `t3-usage` | Guides agents on checking current T3 subscription usage limits, recording hourly snapshots, and generating daily summaries | [skills/t3-usage/SKILL.md](skills/t3-usage/SKILL.md) |
+
+## Prerequisites & Setup
+
+Requires [`mise`](https://mise.jdx.dev/). From the repository root:
+
+```sh
+mise trust
+mise install
+mise tasks ls
+```
+
+Run validation and all tool tests:
+
+```sh
+mise run t3-tools:validate
+```
+
+## Running Tools via `mise`
+
+All tools expose colon-namespaced tasks (`t3-tools:<tool>:<action>`), automatically discovered from `tools/*/mise.tasks.toml`:
+
+```sh
+# Show current T3 subscription usage limits (read-only)
+mise run t3-tools:usage:show
+
+# Record one snapshot into local user state dir (outside Git)
+mise run t3-tools:usage:record
+
+# Print daily summary (compatible with agent-diary KST 09:00 cutoff & 06:00-06:00 window)
+mise run t3-tools:usage:summary -- --hourly
+mise run t3-tools:usage:summary -- --date 2026-12-22 --window diary --hourly
+mise run t3-tools:usage:summary -- --format json
+```
+
+Pass CLI arguments to any `mise` task after `--`. All `t3-tools:*` tasks use `quiet = true` and `raw = true` so stdout stays clean for piping and JSON parsing.
+
+## Running From Any Workspace (`t3-tools` Dispatcher)
+
+`bin/t3-tools` (POSIX) and `bin/t3-tools.cmd` / `bin/t3-tools.ps1` (Windows) provide a lightweight dispatcher around `mise -C <repo> run ...` that preserves the caller's working directory (`T3_TOOLS_CALLER_CWD`) and maps space-separated subcommands to `t3-tools:<tool>:<action>` tasks:
+
+```sh
+t3-tools list
+t3-tools usage show
+t3-tools usage record
+t3-tools usage summary --hourly
+t3-tools usage summary --date 2026-12-22 --format json
+t3-tools validate
+```
+
+### Cross-Agent Exposure Options
+
+This repo supports three composable ways to expose tools to agents across arbitrary workspaces. All three can be installed selectively via `scripts/install.ps1` (Windows) or `scripts/install.sh` (macOS/Linux):
+
+| Mechanism | Command agents run | Install flag | Best for |
+| --- | --- | --- | --- |
+| **1. `t3-tools` launcher on `PATH`** (recommended default) | `t3-tools usage summary --hourly` | `-InstallBin` / `--bin` | Shortest ergonomic CLI; works from any directory & scheduler; always uses this repo's `mise` runtimes; preserves caller CWD |
+| **2. Global `mise` task include** (`~/.config/mise/config.toml`) | `mise run t3-tools:usage:summary -- --hourly` | `-InstallMiseGlobal` / `--mise-global` | Native `mise` workflow across every workspace without an extra wrapper; each task declares its own `tools` & `{{ config_root }}` |
+| **3. Agent Skills** (`~/.agents/skills/` + detected `~/.claude/skills/`, `~/.codex/skills/`, `~/.gemini/config/skills/`) | Agents auto-discover `t3-usage` skill | `-InstallSkills` / `--skills` | Teaches agents *when* and *how* to invoke the CLI (flags, privacy guarantees, cache-freshness caveats) without repeating prompts |
+
+Install examples (Windows PowerShell):
+
+```powershell
+# Preview what would be installed
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallBin -InstallSkills -DryRun
+
+# Install `t3-tools` shim into ~/.local/bin (already on PATH) and link skills
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallBin -InstallSkills
+
+# Optional: also include t3-tools tasks in ~/.config/mise/config.toml
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallMiseGlobal
+```
+
+POSIX counterpart:
+
+```sh
+./scripts/install.sh --bin --skills --dry-run
+./scripts/install.sh --bin --skills
+```
+
+> Note: Installing only creates thin shims/symlinks pointing back to this repository, so `git pull` updates all tools and skills immediately.

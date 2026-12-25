@@ -1,0 +1,39 @@
+["t3-tools:usage"]
+description = "T3 Code subscription usage-limit CLI (subcommands: show, record, summary)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_usage"
+
+["t3-tools:usage:show"]
+description = "Show current T3 Code subscription usage limits without writing logs"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_usage show"
+
+["t3-tools:usage:record"]
+description = "Append one T3 Code subscription usage-limit snapshot to local JSONL logs"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_usage record"
+
+["t3-tools:usage:summary"]
+description = "Print daily Markdown or JSON summary of recorded T3 subscription usage limits"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_usage summary"
+
+["t3-tools:usage:test"]
+description = "Run unit tests for the usage tool"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src", T3_USAGE_DIR = "{{ config_root }}" }
+run = '''python -c "import os, sys, unittest; r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover(os.path.join(os.environ['T3_USAGE_DIR'], 'tests'))); sys.exit(0 if r.wasSuccessful() else 1)"'''

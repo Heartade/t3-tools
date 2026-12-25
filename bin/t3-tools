@@ -1,0 +1,145 @@
+#!/usr/bin/env sh
+# Lightweight POSIX dispatcher for t3-tools mise tasks.
+set -eu
+
+if [ -n "${T3_TOOLS_ROOT:-}" ]; then
+  REPO_ROOT="$T3_TOOLS_ROOT"
+else
+  SCRIPT_PATH="$0"
+  if command -v readlink >/dev/null 2>&1; then
+    while [ -L "$SCRIPT_PATH" ]; do
+      LINK_TARGET="$(readlink "$SCRIPT_PATH")"
+      case "$LINK_TARGET" in
+        /*) SCRIPT_PATH="$LINK_TARGET" ;;
+        *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK_TARGET" ;;
+      esac
+    done
+  fi
+  REPO_ROOT="$(CDPATH= cd -- "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+fi
+
+if ! command -v mise >/dev/null 2>&1; then
+  printf "t3-tools: 'mise' is required on PATH (https://mise.jdx.dev/).\n" >&2
+  exit 127
+fi
+
+if [ -z "${T3_TOOLS_CALLER_CWD:-}" ]; then
+  T3_TOOLS_CALLER_CWD="$(pwd)"
+  export T3_TOOLS_CALLER_CWD
+fi
+
+show_help() {
+  cat <<'EOF'
+t3-tools - Dispatcher for mise-managed T3 CLI toolsets
+
+Usage:
+  t3-tools <tool> [action] [args...]   Dispatch to mise task t3-tools:<tool>[:<action>]
+  t3-tools list                        List available t3-tools tasks
+  t3-tools run <task> [args...]        Run an explicit mise task in this repo
+  t3-tools --help                      Show this help and available tasks
+
+Examples:
+  t3-tools usage show
+  t3-tools usage record
+  t3-tools usage summary --hourly
+  t3-tools validate
+
+Available tasks:
+EOF
+  exec mise -C "$REPO_ROOT" tasks ls --no-header
+}
+
+if [ "$#" -eq 0 ]; then
+  show_help
+fi
+
+case "$1" in
+  -h|--help|help)
+    show_help
+    ;;
+  list)
+    exec mise -C "$REPO_ROOT" run t3-tools:list
+    ;;
+  run)
+    if [ "$#" -lt 2 ]; then
+      printf "t3-tools: 'run' requires a task name.\n" >&2
+      exit 2
+    fi
+    TASK="$2"
+    shift 2
+    if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
+      shift
+    fi
+    if [ "$#" -gt 0 ]; then
+      exec mise -C "$REPO_ROOT" run "$TASK" -- "$@"
+    fi
+    exec mise -C "$REPO_ROOT" run "$TASK"
+    ;;
+  t3-tools:*)
+    TASK="$1"
+    shift
+    if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
+      shift
+    fi
+    if [ "$#" -gt 0 ]; then
+      exec mise -C "$REPO_ROOT" run "$TASK" -- "$@"
+    fi
+    exec mise -C "$REPO_ROOT" run "$TASK"
+    ;;
+esac
+
+TASKS_LIST="$(mise -C "$REPO_ROOT" tasks ls --name-only)"
+
+task_exists() {
+  printf '%s\n' "$TASKS_LIST" | grep -Fx -- "$1" >/dev/null 2>&1
+}
+
+# Match up to 3 colon-separated levels: t3-tools:a:b:c -> t3-tools:a:b -> t3-tools:a
+A="${1:-}"
+B="${2:-}"
+C="${3:-}"
+
+# Normalize colon-separated first arg like usage:summary
+case "$A" in
+  *:*)
+    CANDIDATE="t3-tools:$A"
+    if task_exists "$CANDIDATE"; then
+      shift
+      if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
+      if [ "$#" -gt 0 ]; then
+        exec mise -C "$REPO_ROOT" run "$CANDIDATE" -- "$@"
+      fi
+      exec mise -C "$REPO_ROOT" run "$CANDIDATE"
+    fi
+    ;;
+esac
+
+if [ "$#" -ge 3 ] && [ "${B#-}" = "$B" ] && [ "${C#-}" = "$C" ] && task_exists "t3-tools:$A:$B:$C"; then
+  shift 3
+  if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
+  if [ "$#" -gt 0 ]; then
+    exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B:$C" -- "$@"
+  fi
+  exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B:$C"
+fi
+
+if [ "$#" -ge 2 ] && [ "${B#-}" = "$B" ] && task_exists "t3-tools:$A:$B"; then
+  shift 2
+  if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
+  if [ "$#" -gt 0 ]; then
+    exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B" -- "$@"
+  fi
+  exec mise -C "$REPO_ROOT" run "t3-tools:$A:$B"
+fi
+
+if task_exists "t3-tools:$A"; then
+  shift
+  if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi
+  if [ "$#" -gt 0 ]; then
+    exec mise -C "$REPO_ROOT" run "t3-tools:$A" -- "$@"
+  fi
+  exec mise -C "$REPO_ROOT" run "t3-tools:$A"
+fi
+
+printf "t3-tools: unknown command '%s'. Run 't3-tools list' to see available tasks.\n" "$A" >&2
+exit 2
