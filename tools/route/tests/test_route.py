@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from t3_route import cli
+from t3_route import cli, outcomes
 
 NOW = "2026-12-25T12:00:00+09:00"
 
@@ -130,7 +130,9 @@ class RouteTestCase(unittest.TestCase):
         self.usage_path = self.root / "usage.json"
         self.usage_path.write_text(json.dumps(usage_snapshot()), encoding="utf-8")
         self.profile_path = self.root / "state" / "route" / "profile.json"
-        env = {k: v for k, v in os.environ.items() if k not in ("T3_TOOLS_ROUTE_PROFILE", "T3_TOOLS_CALLER_CWD")}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("T3_TOOLS_ROUTE_PROFILE", "T3_TOOLS_CALLER_CWD", "T3_TOOLS_ROUTE_OUTCOMES_DIR")}
+        env["T3_TOOLS_STATE_DIR"] = str(self.root / "state")
         self.env_patch = mock.patch.dict(os.environ, env, clear=True)
         self.env_patch.start()
 
@@ -635,6 +637,170 @@ class CrossPlatformTests(RouteTestCase):
         claude = next(p for p in report["providers"] if p["id"] == "claudeAgent")
         self.assertTrue(claude["subscriptionMetered"])
         self.assertEqual(claude["quota"]["minRemainingPercent"], 75.0)
+
+
+class OutcomeTests(RouteTestCase):
+    START = "2026-12-25T12:00:00+09:00"
+    END = "2026-12-25T12:30:00+09:00"
+
+    def write_usage(self, five_hour: float, seven_day: float, *, live: bool = True,
+                    seven_day_reset: str = "2026-12-29T00:00:00+09:00") -> None:
+        snapshot = usage_snapshot()
+        claude = snapshot["providers"][0]
+        claude["windows"][0]["usedPercent"] = five_hour
+        claude["windows"][1]["usedPercent"] = seven_day
+        claude["windows"][1]["resetsAt"] = seven_day_reset
+        if live:
+            claude["refreshed"] = True
+        self.usage_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    def outcome(self, *argv: str):
+        return self.run_cli("outcome", *argv, *self.common())
+
+    def start(self, *extra: str, now: str = START) -> str:
+        code, out, err = self.outcome("start", "claudeAgent", "claude-sonnet-5-5", "--usage-json",
+                                      str(self.usage_path), "--now", now, "--format", "json", *extra)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["id"]
+
+    def finish(self, outcome_id: str, *extra: str, now: str = END) -> dict:
+        code, out, err = self.outcome("finish", outcome_id, "--usage-json", str(self.usage_path),
+                                      "--now", now, "--format", "json", *extra)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["record"]
+
+    def outcome_files(self) -> list:
+        return sorted((self.root / "state" / "route" / "outcomes").glob("*.jsonl"))
+
+    def test_start_finish_measures_spend_on_the_model_windows(self) -> None:
+        self.write_usage(90.0, 40.0)
+        outcome_id = self.start("--effort", "medium", "--task-class", "standard",
+                                "--task", "Write tests\nfor the parser")
+        self.write_usage(92.5, 43.0)
+        record = self.finish(outcome_id, "--rating", "4", "--verdict", "adequate", "--notes", "needed one fix")
+        self.assertEqual(record["id"], outcome_id)
+        self.assertTrue(record["spendMeasured"])
+        self.assertEqual({s["window"]: s["deltaPercent"] for s in record["spend"]},
+                         {"five_hour": 2.5, "seven_day": 3.0})
+        self.assertEqual(record["durationMinutes"], 30.0)
+        self.assertEqual(record["task"], "Write tests for the parser")
+        self.assertEqual((record["effort"], record["taskClass"], record["rating"], record["verdict"]),
+                         ("medium", "standard", 4, "adequate"))
+        self.assertEqual(record["concurrent"], 0)
+        files = self.outcome_files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stem, record["machine"])
+        code, out, _ = self.outcome("pending", "--format", "json")
+        self.assertEqual(json.loads(out)["pending"], [])
+        # finishing twice is an argument error
+        code, _, err = self.outcome("finish", outcome_id, "--rating", "4", "--usage-json", str(self.usage_path))
+        self.assertEqual(code, 2)
+        self.assertIn("no pending outcome", err)
+
+    def test_spend_not_measured_without_live_quota_or_across_a_reset(self) -> None:
+        self.write_usage(10.0, 40.0, live=False)
+        outcome_id = self.start()
+        self.write_usage(12.0, 41.0)
+        record = self.finish(outcome_id, "--rating", "3")
+        self.assertFalse(record["spendMeasured"])
+        self.assertEqual(record["spendNote"], "start_not_live")
+        self.assertEqual(record["spend"], [])
+
+        self.write_usage(10.0, 90.0)
+        outcome_id = self.start()
+        self.write_usage(12.0, 2.0, seven_day_reset="2027-01-05T00:00:00+09:00")
+        record = self.finish(outcome_id, "--rating", "5")
+        by_window = {s["window"]: s for s in record["spend"]}
+        self.assertIsNone(by_window["seven_day"]["deltaPercent"])
+        self.assertTrue(by_window["seven_day"]["reset"])
+        self.assertEqual(by_window["five_hour"]["deltaPercent"], 2.0)
+
+    def test_concurrent_delegations_on_the_same_provider_are_counted(self) -> None:
+        self.write_usage(10.0, 40.0)
+        first = self.start()
+        self.start(now="2026-12-25T12:05:00+09:00")
+        record = self.finish(first, "--rating", "4")
+        self.assertEqual(record["concurrent"], 1)
+        code, out, _ = self.outcome("pending", "--format", "json")
+        self.assertEqual(len(json.loads(out)["pending"]), 1)
+        pending_id = json.loads(out)["pending"][0]["id"]
+        code, out, _ = self.outcome("cancel", pending_id, "--format", "json")
+        self.assertTrue(json.loads(out)["cancelled"])
+
+    def test_records_from_every_machine_are_merged_and_summarized(self) -> None:
+        code, _, err = self.outcome("add", "codex", "gpt-big", "--rating", "2", "--verdict", "too-weak",
+                                    "--task-class", "hard", "--effort", "high", "--spent", "secondary=6",
+                                    "--now", self.START)
+        self.assertEqual(code, 0, err)
+        other = self.root / "state" / "route" / "outcomes" / "0123456789abcdef.jsonl"
+        foreign = {
+            "schemaVersion": 1, "id": "feedfacefeedface", "recordedAt": self.END, "machine": "0123456789abcdef",
+            "provider": "codex", "model": "gpt-big", "taskClass": "hard", "rating": 4, "verdict": "adequate",
+            "spend": [{"window": "secondary", "label": "Weekly", "deltaPercent": 4}], "spendMeasured": True,
+            "email": "someone@example.com", "task": "x" * 500,
+        }
+        other.write_text("\n".join([json.dumps(foreign), json.dumps(foreign), "{not json", ""]), encoding="utf-8")
+
+        code, out, err = self.outcome("stats", "--format", "json")
+        self.assertEqual(code, 0)
+        self.assertIn("skipped 1 unreadable", err)
+        groups = json.loads(out)["groups"]
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
+        self.assertEqual((group["runs"], group["avgRating"]), (2, 3.0))
+        self.assertEqual(group["verdicts"], {"adequate": 1, "too-weak": 1})
+        self.assertEqual(group["medianSpend"][0]["medianPercent"], 5.0)
+
+        code, out, _ = self.outcome("list", "--format", "json", "--task-class", "hard")
+        records = json.loads(out)["records"]
+        self.assertEqual([r["rating"] for r in records], [4, 2])  # newest first
+        self.assertNotIn("email", json.dumps(records))
+        self.assertLessEqual(len(records[0]["task"]), outcomes.TASK_MAX_CHARS)
+        code, out, _ = self.outcome("list", "--format", "json", "--task-class", "mechanical")
+        self.assertEqual(json.loads(out)["records"], [])
+
+        report = self.inputs_json()
+        self.assertEqual(report["outcomes"]["records"], 2)
+        self.assertEqual(report["outcomes"]["groups"][0]["model"], "gpt-big")
+        code, out, _ = self.run_cli("inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW)
+        self.assertIn("## Past outcomes (2 records", out)
+        self.assertIn("too-weak 1", out)
+
+    def test_outcome_dir_is_saved_in_the_profile_and_env_overrides_it(self) -> None:
+        synced = self.root / "synced"
+        code, out, err = self.outcome("dir", str(synced), "--format", "json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["source"], "profile")
+        self.assertEqual(json.loads(self.profile_path.read_text(encoding="utf-8"))["outcomesDir"],
+                         str(synced.resolve()))
+        self.outcome("add", "codex", "m", "--rating", "3")
+        self.assertEqual(len(list(synced.glob("*.jsonl"))), 1)
+        with mock.patch.dict(os.environ, {"T3_TOOLS_ROUTE_OUTCOMES_DIR": str(self.root / "env-dir")}):
+            code, out, _ = self.outcome("dir", "--format", "json")
+            self.assertEqual(json.loads(out)["source"], "env")
+        code, out, _ = self.outcome("dir", "-", "--format", "json")
+        self.assertEqual(json.loads(out)["source"], "default")
+
+    def test_invalid_outcome_arguments_exit_2(self) -> None:
+        self.assertEqual(self.outcome("add", "codex", "m", "--rating", "6")[0], 2)
+        self.assertEqual(self.outcome("add", "codex", "m")[0], 2)
+        self.assertEqual(self.outcome("add", "codex", "m", "--rating", "3", "--spent", "weekly")[0], 2)
+        self.assertEqual(self.outcome("finish", "not-an-id", "--rating", "3")[0], 2)
+        self.assertEqual(self.outcome("add", "codex", "m", "--rating", "3", "--verdict", "great")[0], 2)
+
+    def test_symlinked_outcome_log_is_refused(self) -> None:
+        outcome_dir = self.root / "state" / "route" / "outcomes"
+        outcome_dir.mkdir(parents=True)
+        target = self.root / "elsewhere.jsonl"
+        target.write_text("", encoding="utf-8")
+        machine = outcomes.machine_id(self.root / "state" / "route")
+        try:
+            (outcome_dir / f"{machine}.jsonl").symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        code, _, err = self.outcome("add", "codex", "m", "--rating", "3")
+        self.assertEqual(code, 1)
+        self.assertIn("symlink", err)
 
 
 if __name__ == "__main__":

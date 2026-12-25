@@ -5,6 +5,7 @@ Gives agents everything they need to choose a provider, model, and effort before
 1. **Quota**: live subscription windows from the sibling [`usage`](../usage/README.md) tool (`usage show --format json`, run as a subprocess), enriched with `elapsedPercent`, `paceSlackPercent`, `minutesUntilReset`, `earlyWindow`, and `nearLimit`.
 2. **Models**: each provider's models from T3 Code's provider caches, read through a strict whitelist (model id, name, default flag, aliases, option ids and values).
 3. **Plans**: a user-maintained routing profile with the subscription plan per provider. Price, capacity weight, and per-model ratings are optional.
+4. **Past outcomes**: a shared log of finished delegations: provider, model, effort, task class, the quota each one spent, and a 1–5 rating of the result. It can be synced between machines.
 
 Providers whose plan is unknown are listed under `needsUserInput` together with the exact command to record the answer, so an agent can ask the user once and save it.
 
@@ -31,13 +32,22 @@ t3-tools route plan unset claudeAgent
 
 t3-tools route model set codex <model-id> [--tier 1-5] [--cost 1-5] [--windows primary,secondary] [--notes ...]
 t3-tools route model unset codex <model-id>
+
+t3-tools route outcome start codex <model-id> [--effort medium] [--task-class standard] [--task "one line"]   # prints an id
+t3-tools route outcome finish <id> --rating 1-5 [--verdict too-expensive|adequate|too-weak] [--notes ...]
+t3-tools route outcome cancel <id>            # the delegation never ran
+t3-tools route outcome add codex <model-id> --rating 4 [--spent secondary=3,primary=10] [...]   # no start snapshot
+t3-tools route outcome pending                # started, unfinished delegations on this machine
+t3-tools route outcome list [--provider P] [--model M] [--task-class C] [--days N] [--limit 20] [--format json]
+t3-tools route outcome stats [same filters] [--format json]
+t3-tools route outcome dir [<path> | -]       # show, or save the shared directory in the profile
 ```
 
-Via `mise`: `mise run t3-tools:route:inputs -- --format json`, `mise run t3-tools:route:plan -- set codex --plan Plus`, `mise run t3-tools:route:test`.
+Via `mise`: `mise run t3-tools:route:inputs -- --format json`, `mise run t3-tools:route:plan -- set codex --plan Plus`, `mise run t3-tools:route:outcome -- stats`, `mise run t3-tools:route:test`.
 
 `setup` is the only interactive command. It refuses to run without a terminal (exit `2`) and points to `plan set`. Everything else is non-interactive.
 
-Shared flags (accepted before or after the subcommand): `--profile <path>`, `--t3-home <path>`. `inputs`/`setup` also take `--source auto|cli|cache`, `--stale-minutes N`, `--include-disabled`, and `--usage-json <file|->` (use an existing `usage show --format json` output instead of running it).
+Shared flags (accepted before or after the subcommand): `--profile <path>`, `--t3-home <path>`, `--outcomes-dir <path>`. `inputs`/`setup` also take `--source auto|cli|cache`, `--stale-minutes N`, `--include-disabled`, and `--usage-json <file|->` (use an existing `usage show --format json` output instead of running it).
 
 ## Profile
 
@@ -77,9 +87,31 @@ Every field is optional. Missing or invalid values are reported in `warnings` an
 | `models.<id>.quotaWindows` | Window ids from `usage show` that this model draws from |
 | `reviewedAt` | Set on every save. `inputs` warns after 60 days |
 
+## Outcome log
+
+Agents record one outcome per delegation, so later routing decisions can tell whether a provider/model pair is too expensive, adequate, or too weak for a kind of task.
+
+- **`outcome start`** reads quota live (as `inputs` does) and stores a snapshot of the provider's windows locally under `<state dir>/route/pending/`. **`outcome finish`** reads quota again and records the change in used % for each window the model draws from (the same `quotaWindows` that `inputs` assigns). If either read isn't live, or a window resets mid-task, that spend is recorded as not measured (`spendNote`, `reset: true`). It is never guessed.
+- Spend is an **upper bound**: anything else that used the provider meanwhile is included, such as the user, the parent agent, or other children. `concurrent` counts the overlapping delegations on the same provider that this machine knows about. Providers report whole percents (Claude) or finer, so small tasks often show `0`. Medians over several runs are what count.
+- **Ratings**: `--rating` is the quality of the result (1 unusable, 2 major rework, 3 usable with fixes, 4 minor touch-ups, 5 used as-is). `--verdict` is the fit for the task: `too-expensive` (a cheaper model or effort would have done), `adequate`, or `too-weak`.
+- `inputs` adds an `outcomes` section: one row per provider/model/task class, with runs, average rating, verdict counts, median and max spend per window, and the efforts used.
+
+### Sharing between machines
+
+Each machine appends only to its own file, `<outcomes dir>/<machine id>.jsonl`, where the machine id is random and kept in `<state dir>/route/machine-id`. Each machine reads every `*.jsonl` in the directory and removes duplicates by record id. Point every machine at the same synced folder (Dropbox, iCloud Drive, OneDrive, Syncthing, or a Git repo where each machine commits its own file) and no two machines ever write the same file:
+
+```sh
+t3-tools route outcome dir "~/Library/Mobile Documents/com~apple~CloudDocs/t3-tools/outcomes"   # saved in this machine's profile
+```
+
+Location, first match wins: `--outcomes-dir`, `T3_TOOLS_ROUTE_OUTCOMES_DIR`, the profile's `outcomesDir`, then `<state dir>/route/outcomes`. A symlinked directory or file is refused, so give the real path.
+
+Each record keeps only these fields: `id`, `recordedAt`, `machine`, `provider`, `model`, `effort`, `taskClass` (`mechanical|standard|hard|frontier`), `task` (one line, at most 200 characters), `rating`, `verdict`, `notes` (one line, at most 500 characters), `plan` (from the profile when recorded), `startedAt`, `durationMinutes`, `spend[]` (`window`, `label`, `deltaPercent`), `spendMeasured`, `spendNote`, `concurrent`. Unknown fields in other machines' files are dropped on read. Never put secrets, names, or file paths in `task` or `notes`.
+
 ## Report fields (`inputs --format json`)
 
 - `providers[]`: `id`, `label`, `status`, `subscriptionMetered` (has quota windows), `plan`, `planKnown`, `quota` (`minRemainingPercent`, `minLongWindowPaceSlackPercent`, `nearLimitWindows`, `windows[]`, `stale`, `ageMinutes`, `resetCredits`), `models[]` (with `rating`, or `null`).
+- `outcomes`: `dir`, `dirSource`, `records`, `groups[]` (see [Outcome log](#outcome-log)).
 - `needsUserInput[]`: `kind: plan_unknown`, `priority` (`required` for providers with quota windows), `question`, `recordWith`.
 - `warnings[]`: stale quota, quota or catalog unavailable, invalid profile values, old profile review.
 - `thresholds`: near-limit floors: session windows `< 10%`, windows of a day or longer `< 15%`.

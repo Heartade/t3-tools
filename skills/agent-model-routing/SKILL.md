@@ -1,6 +1,6 @@
 ---
 name: agent-model-routing
-description: Choose the provider, model, and reasoning effort before delegating work to another agent — T3 Code `delegate_task`, Claude Code `Agent` subagents, Codex `spawn_agent`, Workflow `agent()` calls, or scheduled agent runs. Reads remaining subscription quota, the user's subscription plan per provider, and available models from `t3-tools route inputs`, and asks the user when a plan is unknown or the choice is genuinely unclear. Use whenever you are about to start a subagent or child task whose provider or model the user has not fixed, or when asked which model or provider to use.
+description: Choose the provider, model, and reasoning effort before delegating work to another agent — T3 Code `delegate_task`, Claude Code `Agent` subagents, Codex `spawn_agent`, Workflow `agent()` calls, or scheduled agent runs. Reads remaining subscription quota, the user's subscription plan per provider, and available models from `t3-tools route inputs`, and past outcomes (quota spent and 1-5 ratings) of earlier delegations, and asks the user when a plan is unknown or the choice is genuinely unclear. Use whenever you are about to start a subagent or child task whose provider or model the user has not fixed, when a delegated task finishes and its result should be rated and recorded, or when asked which model or provider to use.
 ---
 
 # Agent Model Routing
@@ -27,6 +27,7 @@ The report gives, per provider:
 - **Plan**: `plan` (the subscription the user is on), plus optional `price` and `capacityWeight`.
 - **Quota windows**: `remainingPercent`, `resetsAt`, `elapsedPercent`, `paceSlackPercent`, `notStarted`, `earlyWindow`, `nearLimit`, `stale`.
 - **Models**: id, default flag, and effort levels. Optional user ratings: `tier` 1–5, `cost` 1–5, `quotaWindows`.
+- **Past outcomes** (`outcomes.groups`, "Past outcomes" in Markdown): per provider/model/task class, the number of runs, the average 1–5 rating, verdict counts (`too-expensive`, `adequate`, `too-weak`), and the median quota spent per window. These come from every agent on every machine that shares the outcome log.
 - **`needsUserInput`** and **`warnings`**.
 
 In T3 Code, also call `orchestrator_capabilities` (once per thread). It is the authority on which `providerInstanceId`, model ids, and option values `delegate_task` accepts. Read quota once per routing decision, and reuse it for a whole fan-out.
@@ -49,6 +50,13 @@ The plan is the one input you cannot infer. Before routing, check `needsUserInpu
 | Standard | implement a well-specified change, write tests, focused research, docs | mid-tier | medium |
 | Hard | ambiguous specs, subtle debugging, architecture, security or correctness review, large refactors | top-tier | high |
 | Frontier | a top-tier attempt failed, very high stakes, or the user asks for the best | the strongest available | high |
+
+**Past outcomes beat guesses.** When `outcomes.groups` has runs for a candidate on this task class (or a neighbouring one):
+
+- Mostly `too-weak`, or an average rating under 3: step up a tier or an effort level.
+- Mostly `too-expensive` with ratings of 4 or more: try the next cheaper model or effort.
+- Median spend tells you what one run costs. Compare it with `remainingPercent` before a fan-out: 10 children × 4% weekly is 40%.
+- One or two runs are an anecdote, not a rule. Spend is an upper bound, because other use of the provider during the run counts too.
 
 **Ratings are optional.** When a model has no `rating`, place it with your own knowledge of the model family. Within a family, newer and larger is stronger (e.g. Claude: Haiku < Sonnet < Opus < Fable). For a model name you cannot place, prefer the provider's `isDefault` model. A user-set `tier`/`cost` overrides your judgment.
 
@@ -100,7 +108,25 @@ Use the live schema of your tool. These are shapes, not exact signatures:
 | Codex (no T3) | `spawn_agent` per its schema | Not available |
 | Workflow scripts | `agent(prompt, { model })` per the workflow reference | |
 
-## 7. Worked example (illustrative numbers)
+## 7. Record the outcome
+
+Record every delegation you routed, so the next agent knows how it went. This is cheap: two commands and a few seconds of quota reads.
+
+```sh
+id=$(t3-tools route outcome start <provider> <model> --effort <value> --task-class standard --task "Add retry to the HTTP client")
+# … delegate, wait, and review the child's result …
+t3-tools route outcome finish "$id" --rating 4 --verdict adequate --notes "missed one edge case"
+```
+
+- Start just before dispatching. Finish after you have **checked the result**, not when the child says it is done. For a fan-out, record one outcome per child, or one for the batch if all children share a provider and model.
+- **Rating** is the quality of the result: 1 unusable or failed, 2 needed major rework, 3 usable with fixes, 4 minor touch-ups, 5 used as-is.
+- **Verdict** is the fit for the task: `too-expensive` if a cheaper model or effort would clearly have done, `too-weak` if it missed things a stronger model would have caught or had to be redone, otherwise `adequate`.
+- If the child never ran (dispatch failed, or the user cancelled), use `t3-tools route outcome cancel <id>`. If it ran and failed, finish it with rating 1.
+- If you forgot to start, use `t3-tools route outcome add <provider> <model> --rating N …`. Spend is then not measured, unless the child reported it (`--spent window=percent`).
+- Write `--task` and `--notes` as one generic line: what kind of work it was. Never include secrets, names, emails, file paths, or customer data. The log may be synced between machines.
+- Child agents and scheduled runs can record too. Pass the outcome id to whoever reviews the result.
+
+## 8. Worked example (illustrative numbers)
 
 Plans recorded: Claude on a top-tier plan, Codex on an entry plan, Antigravity unknown → ask once, then record it.
 
@@ -110,9 +136,11 @@ Quota: Claude weekly pace slack +3. Codex weekly −4 with 22% left. Antigravity
 - *Hard review of Claude-written code*: top-tier from a different family. Codex is over pace on a small plan, so use Antigravity's strongest Gemini model, or a Claude model via Antigravity's unused third-party pool.
 - *Standard implementation in this Claude thread*: Claude is near pace on a big plan. Native `Agent` with Sonnet at medium.
 - *Twenty-child fan-out at high effort*: big spend, so confirm the provider split with the user first.
+- *Past outcomes show `codex / <model>` on standard tasks: 6 runs, average 4.5, verdicts mostly `too-expensive`*: try the next cheaper Codex model, or a lower effort, for this standard task.
 
 ## Rules
 
 - Never read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) or the profile file directly. Use `t3-tools route` and `t3-tools usage` (see the `t3-usage` skill).
 - The profile holds plan names, prices, and ratings only: never record account ids, emails, or tokens in it.
+- Never read or edit outcome files directly: use `t3-tools route outcome list|stats` and `inputs`. To share outcomes between machines, the user points each machine at a synced folder with `t3-tools route outcome dir <path>`.
 - If `warnings` says the profile review is old, ask the user once whether their plans are still current.
