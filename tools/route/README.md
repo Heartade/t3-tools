@@ -13,9 +13,11 @@ Providers whose plan is unknown are listed under `needsUserInput` together with 
 
 ## Commands
 
+`inputs` and `setup` read quota live through the provider CLIs by default. Providers with separate pools (Antigravity) get one table row per pool, and each model carries the `quotaWindows` it draws from.
+
 ```sh
 t3-tools route inputs                         # Markdown summary
-t3-tools route inputs --refresh               # re-read stale quota through the provider CLIs
+t3-tools route inputs --no-refresh            # cached quota only (default reads it live)
 t3-tools route inputs --format json           # JSON (models: id, name, default, effort levels)
 t3-tools route inputs --format json --models full   # every model option
 t3-tools route inputs --models none           # plans and quota only

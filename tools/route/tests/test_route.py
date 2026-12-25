@@ -194,6 +194,7 @@ class InputsTests(RouteTestCase):
         self.assertEqual(summary[0], {
             "id": "claudeAgent-big", "name": "Big Model", "isDefault": True,
             "effort": "effort: low|high", "rating": None,
+            "quotaWindows": ["five_hour", "seven_day"],
         })
         full = self.inputs_json("--models", "full")["providers"][0]["models"][0]
         self.assertEqual(full["options"][0], {"id": "effort", "values": ["low", "high"], "type": "select", "default": "low"})
@@ -519,6 +520,44 @@ class CrossPlatformTests(RouteTestCase):
             self.assertFalse(cli.is_symlinked(Path("/tmp/nonexistent-t3-route-test.json")))
             self.assertFalse(cli.is_symlinked(Path("/tmp/nonexistent-t3-route-dir/profile.json")))
 
+    def test_separate_pools_and_scoped_windows_are_not_merged(self) -> None:
+        def window(window_id: str, label: str, used: float) -> dict:
+            return {"id": window_id, "label": label, "kind": "weekly", "usedPercent": used,
+                    "windowDurationMins": 10080, "resetsAt": "2026-12-27T00:00:00+09:00"}
+
+        now = cli.parse_iso("2026-12-25T00:00:00+09:00")
+        quota = cli.summarize_quota({"windows": [
+            window("gemini-weekly", "Gemini Models · Weekly", 5),
+            window("3p-weekly", "Claude and GPT models · Weekly", 90),
+        ]}, now)
+        self.assertIsNone(quota["minRemainingPercent"])
+        self.assertEqual([p["minRemainingPercent"] for p in quota["pools"]], [95.0, 10.0])
+        for model_id, pool in (("gemini-x", "Gemini Models"), ("claude-x", "Claude and GPT models"),
+                               ("mystery", None)):
+            model = {"id": model_id, "rating": None}
+            cli.assign_quota_windows(model, quota)
+            self.assertEqual(model.get("quotaPool"), pool)
+        rated = {"id": "gemini-x", "rating": {"quotaWindows": ["3p-weekly"]}}
+        cli.assign_quota_windows(rated, quota)
+        self.assertEqual(rated["quotaWindows"], ["3p-weekly"])
+
+        claude = cli.summarize_quota({"windows": [
+            window("seven_day", "Weekly", 40), window("seven_day_fable", "Weekly · Fable", 99),
+        ]}, now)
+        self.assertNotIn("pools", claude)
+        self.assertEqual(claude["minRemainingPercent"], 60.0)
+        for model_id, ids in (("claude-opus-x", ["seven_day"]),
+                              ("claude-fable-x", ["seven_day", "seven_day_fable"])):
+            model = {"id": model_id, "rating": None}
+            cli.assign_quota_windows(model, claude)
+            self.assertEqual(model["quotaWindows"], ids)
+
+    def test_refresh_is_on_by_default(self) -> None:
+        parse = cli.build_parser().parse_args
+        self.assertEqual(parse(["inputs"]).refresh, "all")
+        self.assertEqual(parse(["inputs", "--refresh", "stale"]).refresh, "stale")
+        self.assertIsNone(parse(["inputs", "--no-refresh"]).refresh)
+
     def test_inputs_invokes_usage_subprocess_with_resolved_t3_home(self) -> None:
         # Add usageLimits to claudeAgent.json so sibling t3_usage cache mode returns windows
         claude_cache = self.t3_home / "caches" / "claudeAgent.json"
@@ -540,7 +579,7 @@ class CrossPlatformTests(RouteTestCase):
 
         with mock.patch.dict(os.environ, {"T3_TOOLS_CALLER_CWD": str(self.root)}, clear=False):
             code, out, err = self.run_cli(
-                "inputs", "--profile", "state/route/profile.json", "--t3-home", "t3",
+                "inputs", "--no-refresh", "--profile", "state/route/profile.json", "--t3-home", "t3",
                 "--source", "cache", "--now", NOW, "--format", "json",
             )
         self.assertEqual(code, 0, err)
