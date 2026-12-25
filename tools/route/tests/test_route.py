@@ -181,6 +181,44 @@ class InputsTests(RouteTestCase):
         self.assertEqual(claude["quota"]["nearLimitWindows"], ["five_hour"])
         self.assertEqual(claude["quota"]["minLongWindowPaceSlackPercent"], 10.0)
 
+    def test_just_started_window_has_no_pace(self) -> None:
+        # Antigravity-style pools: Gemini is mid-week and under pace; the third-party
+        # pool started 10 minutes ago with 1.5% used, which is noise, not "over pace".
+        snapshot = usage_snapshot()
+        snapshot["providers"].append({
+            "id": "antigravity", "driver": "antigravity", "label": "Antigravity", "enabled": True,
+            "status": "ready", "checkedAt": NOW, "ageMinutes": 0.5, "stale": False,
+            "windows": [
+                {   # 84 of 168 hours elapsed -> elapsed 50%, used 10% -> slack +40
+                    "id": "gemini-weekly", "kind": "weekly", "label": "Gemini Models · Weekly",
+                    "usedPercent": 10.0, "remainingPercent": 90.0,
+                    "resetsAt": "2026-12-29T00:00:00+09:00", "windowDurationMins": 10080,
+                },
+                {   # 10 minutes into the week -> elapsed 0.1%
+                    "id": "3p-weekly", "kind": "weekly", "label": "Claude and GPT models · Weekly",
+                    "usedPercent": 1.5, "remainingPercent": 98.5,
+                    "resetsAt": "2027-01-01T11:50:00+09:00", "windowDurationMins": 10080,
+                },
+            ],
+        })
+        self.usage_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        quota = next(p for p in self.inputs_json()["providers"] if p["id"] == "antigravity")["quota"]
+        windows = {w["id"]: w for w in quota["windows"]}
+        self.assertTrue(windows["3p-weekly"]["earlyWindow"])
+        self.assertIsNone(windows["3p-weekly"]["paceSlackPercent"])
+        self.assertEqual(windows["3p-weekly"]["elapsedPercent"], 0.1)
+        self.assertEqual(windows["gemini-weekly"]["paceSlackPercent"], 40.0)
+        pools = {p["name"]: p for p in quota["pools"]}
+        self.assertEqual(pools["Gemini Models"]["minLongWindowPaceSlackPercent"], 40.0)
+        self.assertIsNone(pools["Claude and GPT models"]["minLongWindowPaceSlackPercent"])
+        self.assertTrue(pools["Claude and GPT models"]["paceJustStarted"])
+
+        code, out, err = self.run_cli("inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW)
+        self.assertEqual(code, 0, err)
+        row = next(line for line in out.splitlines() if line.startswith("| Antigravity · Claude and GPT models"))
+        self.assertIn("| just started |", row)
+        self.assertIn("pace slack just started", out)
+
     def test_not_started_window_and_stale_warning(self) -> None:
         report = self.inputs_json()
         codex = report["providers"][1]

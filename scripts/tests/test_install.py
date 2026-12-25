@@ -1,17 +1,31 @@
 """Tests for the global mise config editing in scripts/install.sh."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-ENTRY = f"{ROOT}/tools/*/mise.tasks.toml"
+# install.sh is POSIX-only, but Git for Windows ships `sh`, so it is tested there too.
+SH = shutil.which("sh")
 
 
-@unittest.skipIf(os.name == "nt", "install.sh is for POSIX; Windows uses install.ps1")
+def posix(path: Path) -> str:
+    return str(path).replace("\\", "/")
+
+
+def script_root() -> str:
+    """The repo root as install.sh sees it (`pwd -P`; `/c/...` under Git for Windows)."""
+    proc = subprocess.run([SH, "-c", 'cd "$1" && pwd -P', "sh", posix(ROOT)], capture_output=True, text=True)
+    return proc.stdout.strip() or posix(ROOT)
+
+
+ENTRY = f"{script_root()}/tools/*/mise.tasks.toml" if SH else ""
+
+
+@unittest.skipIf(SH is None, "POSIX sh not available")
 class TestMiseGlobal(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -25,7 +39,7 @@ class TestMiseGlobal(unittest.TestCase):
 
     def run_script(self, *extra: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.run(
-            ["sh", str(ROOT / "scripts" / "install.sh"), "--mise-global", "--mise-config", str(self.config), *extra],
+            [SH, posix(ROOT / "scripts" / "install.sh"), "--mise-global", "--mise-config", posix(self.config), *extra],
             capture_output=True, text=True,
         )
 
@@ -66,10 +80,24 @@ class TestMiseGlobal(unittest.TestCase):
                 self.assertIn(ENTRY, proc.stderr)
                 self.assertEqual(self.config.read_text(encoding="utf-8"), text)
 
+    def test_array_of_tables_header_ends_task_config(self) -> None:
+        proc = self.install('[task_config]\ndir = "x"\n\n[[hooks.enter]]\nscript = "echo hi"\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        try:
+            import tomllib
+        except ImportError:  # Python < 3.11
+            self.skipTest("tomllib not available")
+        data = tomllib.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(data["task_config"]["includes"], [ENTRY])
+        self.assertEqual(data["hooks"]["enter"], [{"script": "echo hi"}])
+
     def test_symlinked_config_stays_a_symlink(self) -> None:
         real = Path(self.tmp.name) / "dotfiles.toml"
         real.write_text('[tools]\npython = "3.12"\n', encoding="utf-8")
-        self.config.symlink_to(real)
+        try:
+            self.config.symlink_to(real)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
         for extra, present in (((), True), (("--uninstall",), False)):
             proc = self.run_script(*extra)
             self.assertEqual(proc.returncode, 0, proc.stderr)

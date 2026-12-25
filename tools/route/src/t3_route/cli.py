@@ -39,6 +39,9 @@ DEFAULT_REVIEW_STALE_DAYS = 60
 SESSION_FLOOR_PERCENT = 10.0
 LONG_WINDOW_FLOOR_PERCENT = 15.0
 LONG_WINDOW_MINUTES = 24 * 60
+# Pace is noise until a window has run for a while: 1% used in the first hour of a
+# week reads as "over pace". Windows below this elapsed share report no pace slack.
+EARLY_WINDOW_PERCENT = 5.0
 CLEAR = "-"
 
 IGNORED_CACHE_FILES = {"codex-local-probe.json"}
@@ -410,9 +413,10 @@ def enrich_window(window: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         minutes_until = max(0.0, (resets - now).total_seconds() / 60.0)
         if duration:
             elapsed = clamp(100.0 * (1.0 - minutes_until / duration))
+    early = not not_started and elapsed is not None and elapsed < EARLY_WINDOW_PERCENT
     if not_started:
         slack = 100.0
-    elif elapsed is not None and used is not None:
+    elif elapsed is not None and used is not None and not early:
         slack = elapsed - used
 
     floor = LONG_WINDOW_FLOOR_PERCENT if is_long else SESSION_FLOOR_PERCENT
@@ -428,6 +432,7 @@ def enrich_window(window: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         "elapsedPercent": round(elapsed, 1) if elapsed is not None else None,
         "paceSlackPercent": round(slack, 1) if slack is not None else None,
         "notStarted": not_started,
+        "earlyWindow": early,
         "longWindow": is_long,
         "nearLimit": remaining is not None and remaining < floor,
     }
@@ -448,10 +453,13 @@ def model_scope(label: str) -> Optional[str]:
 def window_minimums(windows: List[Dict[str, Any]]) -> Dict[str, Any]:
     remaining = [w["remainingPercent"] for w in windows if w["remainingPercent"] is not None]
     long_slack = [w["paceSlackPercent"] for w in windows if w["longWindow"] and w["paceSlackPercent"] is not None]
-    return {
+    minimums: Dict[str, Any] = {
         "minRemainingPercent": min(remaining) if remaining else None,
         "minLongWindowPaceSlackPercent": min(long_slack) if long_slack else None,
     }
+    if not long_slack and any(w["longWindow"] and w.get("earlyWindow") for w in windows):
+        minimums["paceJustStarted"] = True
+    return minimums
 
 
 def summarize_pools(windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -773,7 +781,7 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             lines.append(
                 f"| {name} (`{p['id']}`) | {plan} | {p['status'] or '—'} | "
                 f"{fmt_pct(numbers.get('minRemainingPercent'))} | "
-                f"{fmt_signed(numbers.get('minLongWindowPaceSlackPercent'))} | "
+                f"{'just started' if numbers.get('paceJustStarted') else fmt_signed(numbers.get('minLongWindowPaceSlackPercent'))} | "
                 f"{', '.join(numbers.get('nearLimitWindows') or []) or '—'} | {age_text} |"
             )
     lines.append("")
@@ -785,7 +793,7 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             reset = w["resetsAt"] or "not started"
             lines.append(
                 f"- {w['label']}: {fmt_pct(w['remainingPercent'])} left, resets {reset}, "
-                f"pace slack {fmt_signed(w['paceSlackPercent'])}"
+                f"pace slack {'just started' if w.get('earlyWindow') else fmt_signed(w['paceSlackPercent'])}"
             )
         lines.append("")
     lines.append("## Models")

@@ -146,6 +146,7 @@ def validate_posix_scripts() -> List[str]:
     errors: List[str] = []
     posix_scripts = [ROOT / "bin" / "t3-tools", ROOT / "scripts" / "install.sh"]
     sh_exe = shutil.which("sh") if os.name != "nt" else None
+    git_exe = shutil.which("git")
     for script in posix_scripts:
         if not script.is_file():
             errors.append(f"{script.relative_to(ROOT)}: missing POSIX script")
@@ -153,6 +154,15 @@ def validate_posix_scripts() -> List[str]:
         raw = script.read_bytes()
         if b"\r\n" in raw:
             errors.append(f"{script.relative_to(ROOT)}: contains CRLF line endings (must be LF)")
+        if git_exe and (ROOT / ".git").exists():
+            rel = script.relative_to(ROOT).as_posix()
+            proc = subprocess.run(
+                [git_exe, "-C", str(ROOT), "check-attr", "eol", "--", rel], capture_output=True, text=True
+            )
+            if proc.returncode == 0 and not proc.stdout.strip().endswith(": lf"):
+                errors.append(
+                    f"{rel}: .gitattributes must set 'eol=lf' (Git for Windows checks out CRLF by default)"
+                )
         if os.name != "nt":
             if not os.access(script, os.X_OK):
                 errors.append(f"{script.relative_to(ROOT)}: missing executable bit (+x)")

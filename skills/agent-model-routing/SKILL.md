@@ -25,7 +25,7 @@ t3-tools route inputs --format json    # same data for programmatic use (add --m
 The report gives, per provider:
 
 - **Plan**: `plan` (the subscription the user is on), plus optional `price` and `capacityWeight`.
-- **Quota windows**: `remainingPercent`, `resetsAt`, `elapsedPercent`, `paceSlackPercent`, `nearLimit`, `stale`.
+- **Quota windows**: `remainingPercent`, `resetsAt`, `elapsedPercent`, `paceSlackPercent`, `notStarted`, `earlyWindow`, `nearLimit`, `stale`.
 - **Models**: id, default flag, and effort levels. Optional user ratings: `tier` 1–5, `cost` 1–5, `quotaWindows`.
 - **`needsUserInput`** and **`warnings`**.
 
@@ -67,7 +67,7 @@ Drop candidates whose provider `status` isn't `ready`, has `needsUsageAccess`, o
 
 Among the rest:
 
-1. **Pace slack** (`paceSlackPercent`, already computed): positive means under-used for this point in the window. Use the minimum across the candidate's weekly windows. A `notStarted` window counts as fully available.
+1. **Pace slack** (`paceSlackPercent`, already computed): positive means under-used for this point in the window. Use the minimum across the candidate's weekly windows. A `notStarted` window counts as fully available. An `earlyWindow` (under 5% of the window elapsed; "just started" in the table) has no pace figure because it would be noise: treat it as available unless its `remainingPercent` is low.
 2. **Plan capacity**: the same % is worth more on a bigger plan. Estimate relative capacity from the plan names with your own knowledge; a user-set `capacityWeight` overrides your estimate. Plan `none` means no subscription: treat its capacity as small and avoid paying per use unless asked. Plan `local` means free, but limited by the user's hardware.
 3. **Use-it-or-lose-it**: a weekly window resetting within ~24 h with a lot remaining is the best place for heavy work.
 4. **Stale data** (`stale: true`): the live read failed, so the numbers are optimistic. Prefer fresh providers when it is close.
