@@ -1,6 +1,7 @@
 """Tests for the global mise config editing in scripts/install.sh."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,8 +9,29 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def find_sh():
+    """A POSIX sh: on PATH, or the one Git for Windows ships next to git.exe."""
+    found = shutil.which("sh")
+    if found or os.name != "nt":
+        return found
+    git = shutil.which("git")
+    if not git:
+        return None
+    for parent in list(Path(git).resolve().parents)[:3]:
+        for candidate in (parent / "usr" / "bin" / "sh.exe", parent / "bin" / "sh.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 # install.sh is POSIX-only, but Git for Windows ships `sh`, so it is tested there too.
-SH = shutil.which("sh")
+SH = find_sh()
+# Git's sh needs its own coreutils (dirname, grep, awk) when they are not on PATH.
+SH_ENV = dict(os.environ)
+if SH and not shutil.which("sh"):
+    SH_ENV["PATH"] = str(Path(SH).parent) + os.pathsep + SH_ENV.get("PATH", "")
 
 
 def posix(path: Path) -> str:
@@ -18,7 +40,9 @@ def posix(path: Path) -> str:
 
 def script_root() -> str:
     """The repo root as install.sh sees it (`pwd -P`; `/c/...` under Git for Windows)."""
-    proc = subprocess.run([SH, "-c", 'cd "$1" && pwd -P', "sh", posix(ROOT)], capture_output=True, text=True)
+    proc = subprocess.run(
+        [SH, "-c", 'cd "$1" && pwd -P', "sh", posix(ROOT)], capture_output=True, text=True, env=SH_ENV
+    )
     return proc.stdout.strip() or posix(ROOT)
 
 
@@ -40,7 +64,7 @@ class TestMiseGlobal(unittest.TestCase):
     def run_script(self, *extra: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.run(
             [SH, posix(ROOT / "scripts" / "install.sh"), "--mise-global", "--mise-config", posix(self.config), *extra],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=SH_ENV,
         )
 
     def test_editable_shapes(self) -> None:
