@@ -210,6 +210,18 @@ if [ "$DO_MISE" -eq 1 ]; then
           TMP_FILE="${MISE_CONFIG}.tmp.$$"
           awk -v entry="$ENTRY" '
             BEGIN { in_tc = 0; inserted = 0; seen_tc = 0 }
+            # [[array.of.tables]] header: ends [task_config] like any other header.
+            /^[[:space:]]*\[\[/ {
+              if (in_tc && !inserted) {
+                print "includes = ["
+                print entry
+                print "]"
+                inserted = 1
+              }
+              in_tc = 0
+              print $0
+              next
+            }
             /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/ {
               if (in_tc && !inserted) {
                 print "includes = ["

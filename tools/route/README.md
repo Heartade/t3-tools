@@ -2,7 +2,7 @@
 
 Gives agents everything they need to choose a provider, model, and effort before delegating work, in one call:
 
-1. **Quota**: live subscription windows from the sibling [`usage`](../usage/README.md) tool (`usage show --format json`, run as a subprocess), enriched with `elapsedPercent`, `paceSlackPercent`, `minutesUntilReset`, and `nearLimit`.
+1. **Quota**: live subscription windows from the sibling [`usage`](../usage/README.md) tool (`usage show --format json`, run as a subprocess), enriched with `elapsedPercent`, `paceSlackPercent`, `minutesUntilReset`, `earlyWindow`, and `nearLimit`.
 2. **Models**: each provider's models from T3 Code's provider caches, read through a strict whitelist (model id, name, default flag, aliases, option ids and values).
 3. **Plans**: a user-maintained routing profile with the subscription plan per provider. Price, capacity weight, and per-model ratings are optional.
 
@@ -84,6 +84,6 @@ Every field is optional. Missing or invalid values are reported in `warnings` an
 - `warnings[]`: stale quota, quota or catalog unavailable, invalid profile values, old profile review.
 - `thresholds`: near-limit floors: session windows `< 10%`, windows of a day or longer `< 15%`.
 
-Pace slack is `elapsedPercent − usedPercent`, where `elapsedPercent = 100 × (1 − minutesUntilReset / windowDurationMins)`. A window with no reset time and 0% used is `notStarted` and counts as `+100`.
+Pace slack is `elapsedPercent − usedPercent`, where `elapsedPercent = 100 × (1 − minutesUntilReset / windowDurationMins)`. A window with no reset time and 0% used is `notStarted` and counts as `+100`. A window with under 5% elapsed is an `earlyWindow` and reports `paceSlackPercent: null`, because pace that early is noise (1% used in the first hour of a week would read as over pace). Such windows are left out of the pool and provider pace minimums; when they are the only weekly windows, `paceJustStarted: true` is set and the table shows "just started".
 
 The command exits `0` even when quota can't be read (`quotaSource.error` explains why), so plans and models stay usable. It exits `1` on an unreadable or symlinked profile and `2` on invalid arguments.
