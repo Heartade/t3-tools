@@ -12,9 +12,9 @@ Merges three sources into one report an agent can read in a single call:
    optional price, capacity weight, and per-model ratings) stored in the OS user
    state directory, outside Git.
 
-4. A shared outcome log (``route outcome``): quota spent and a 1-5 rating for past
-   delegations per provider/model, from every machine that writes to the same
-   outcome directory.
+4. A shared outcome log (``route outcome``): quota spent, token counts, and a 1-5
+   rating for past delegations per provider/model, from every machine that writes to
+   the same outcome directory.
 
 Every profile field is optional. When a provider's plan is unknown the report
 lists it under ``needsUserInput`` so the agent can ask the user and record the
@@ -37,6 +37,7 @@ import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from t3_route import outcomes
+from t3_route import tokens as token_usage
 from t3_route.outcomes import is_symlinked
 
 SCHEMA_VERSION = 1
@@ -842,8 +843,8 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
     lines.append("")
     groups = (report.get("outcomes") or {}).get("groups") or []
     if groups:
-        lines.append(f"## Past outcomes ({report['outcomes']['records']} records; "
-                     "spend is the median quota used per run, an upper bound)")
+        lines.append(f"## Past outcomes ({report['outcomes']['records']} records; spend is the median quota "
+                     "used per run, an upper bound; tokens are the child's own, where counted)")
         lines.extend(render_outcome_table(groups[:OUTCOME_MARKDOWN_ROWS]))
         if len(groups) > OUTCOME_MARKDOWN_ROWS:
             lines.append(f"\n{len(groups) - OUTCOME_MARKDOWN_ROWS} more in `t3-tools route outcome stats`.")
@@ -861,13 +862,14 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
 
 
 def render_outcome_table(groups: List[Dict[str, Any]]) -> List[str]:
-    lines = ["| Provider / model | Class | Runs | Avg rating | Verdicts | Median spend | Efforts |",
-             "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Provider / model | Class | Runs | Avg rating | Verdicts | Median spend | Median tokens | Efforts |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for g in groups:
         lines.append(
             f"| `{g['provider']}` / `{g['model']}` | {g['taskClass'] or '—'} | {g['runs']} | "
             f"{g['avgRating']:.1f} | {outcomes.format_verdicts(g['verdicts'])} | "
-            f"{outcomes.format_spend(g['medianSpend'])} | {', '.join(g['efforts']) or '—'} |"
+            f"{outcomes.format_spend(g['medianSpend'])} | {outcomes.format_median_tokens(g.get('medianTokens'))} | "
+            f"{', '.join(g['efforts']) or '—'} |"
         )
     return lines
 
@@ -875,13 +877,14 @@ def render_outcome_table(groups: List[Dict[str, Any]]) -> List[str]:
 def render_outcome_list(records: List[Dict[str, Any]]) -> str:
     if not records:
         return "No outcomes recorded.\n"
-    lines = ["| Recorded | Provider / model | Effort | Class | Rating | Verdict | Spend | Task |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Recorded | Provider / model | Effort | Class | Rating | Verdict | Spend | Tokens | Task |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in records:
         spend = outcomes.format_spend(r["spend"], "deltaPercent") if r["spendMeasured"] else (r["spendNote"] or "not measured")
         lines.append(
             f"| {r['recordedAt'][:16]} | `{r['provider']}` / `{r['model']}` | {r['effort'] or '—'} | "
             f"{r['taskClass'] or '—'} | {r['rating']} | {r['verdict'] or '—'} | {spend} | "
+            f"{token_usage.format_tokens(r.get('tokens')) if r.get('tokens') else '—'} | "
             f"{(r['task'] or '').replace('|', '/')} |"
         )
     return "\n".join(lines) + "\n"
@@ -1095,6 +1098,26 @@ def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(include_disabled=True)
 
 
+def add_token_arguments(parser: argparse.ArgumentParser, *, window: bool) -> None:
+    """Where to read the child's own token counts (all repeatable, all local to this machine)."""
+    group = parser.add_argument_group("token counts (the child's own usage, read on this machine)")
+    group.add_argument("--thread", action="append", default=[], metavar="ID",
+                       help="T3 thread id of a delegate_task child (Claude, Codex, Antigravity; "
+                            "GitHub Copilot via its own store)")
+    group.add_argument("--claude-agent", action="append", default=[], metavar="ID",
+                       help="Claude Code subagent id (the agentId an Agent call returns)")
+    group.add_argument("--codex-session", action="append", default=[], metavar="ID_OR_NAME",
+                       help="Codex session id, or a spawn_agent subagent's nickname")
+    group.add_argument("--copilot-session", action="append", default=[], metavar="ID",
+                       help="GitHub Copilot CLI session id")
+    if window:
+        group.add_argument("--copilot-window", action="store_true",
+                           help="Every Copilot request since the start (approximate)")
+    parser.add_argument("--claude-home", help=argparse.SUPPRESS)
+    parser.add_argument("--codex-home", help=argparse.SUPPRESS)
+    parser.add_argument("--copilot-home", help=argparse.SUPPRESS)
+
+
 def add_outcome_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--provider", help="Only this providerInstanceId")
     parser.add_argument("--model", help="Only this model id")
@@ -1185,6 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
     finish.add_argument("--notes", help=f"Optional one-line notes (max {outcomes.NOTES_MAX_CHARS} chars)")
     finish.add_argument("--format", choices=("text", "json"), default="text")
     add_snapshot_arguments(finish)
+    add_token_arguments(finish, window=True)
 
     cancel = outcome_parser("cancel", "Drop a started delegation without recording it")
     cancel.add_argument("id")
@@ -1202,6 +1226,13 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--spent", help="Quota used, as window=percent pairs, e.g. seven_day=3,five_hour=12")
     add.add_argument("--format", choices=("text", "json"), default="text")
     add.add_argument("--now", help=argparse.SUPPRESS)
+    add_token_arguments(add, window=False)
+
+    tokens = outcome_parser("tokens", "Show a child's token counts without recording anything")
+    tokens.add_argument("--since", help="Only usage from this ISO 8601 time on (required by --copilot-window)")
+    tokens.add_argument("--format", choices=("text", "json"), default="text")
+    tokens.add_argument("--now", help=argparse.SUPPRESS)
+    add_token_arguments(tokens, window=True)
 
     pending = outcome_parser("pending", "List started, unfinished delegations on this machine")
     pending.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -1409,8 +1440,60 @@ def outcome_text_args(args: argparse.Namespace) -> Dict[str, Any]:
 def describe_record(record: Dict[str, Any]) -> str:
     spend = (outcomes.format_spend(record["spend"], "deltaPercent") if record["spendMeasured"]
              else f"spend not measured ({record['spendNote'] or 'no data'})")
+    tokens = f"; {token_usage.format_tokens(record['tokens'])}" if record.get("tokens") else ""
     return (f"Recorded {record['provider']}/{record['model']}: rating {record['rating']}"
-            f"{', ' + record['verdict'] if record['verdict'] else ''}; {spend}")
+            f"{', ' + record['verdict'] if record['verdict'] else ''}; {spend}{tokens}")
+
+
+def wants_tokens(args: argparse.Namespace) -> bool:
+    return bool(args.thread or args.claude_agent or args.codex_session or args.copilot_session
+                or getattr(args, "copilot_window", False))
+
+
+def collect_tokens(
+    args: argparse.Namespace, since: Optional[datetime], until: datetime
+) -> Optional[Dict[str, Any]]:
+    """Read every token source the flags name and sum them (None when no flag was given)."""
+    if not wants_tokens(args):
+        return None
+    if getattr(args, "copilot_window", False) and since is None:
+        raise UsageError("--copilot-window needs a start time (`outcome finish`, or `outcome tokens --since`)")
+    try:
+        for value in args.thread:
+            token_usage._ref(value, "T3 thread id")
+        for value in args.claude_agent:
+            token_usage._ref(value, "Claude agent id")
+        for value in args.codex_session:
+            token_usage._ref(value, "Codex session id or agent nickname")
+        for value in args.copilot_session:
+            token_usage._ref(value, "Copilot session id")
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    t3_home = resolve_t3_home(args.t3_home)
+    copilot = token_usage.copilot_home(resolve_user_path(args.copilot_home) if args.copilot_home else None)
+    usages: List[Dict[str, Any]] = []
+    for thread_id in args.thread:
+        usage = token_usage.t3_thread_usage(t3_home, thread_id, since)
+        instance = usage.get("providerInstance") or ""
+        if usage["status"] == "unavailable" and "copilot" in instance.lower() and usage.get("span"):
+            # T3 gets no counts from Copilot over ACP; Copilot's own store has them.
+            span_from = outcomes.parse_time(usage["span"]["from"])
+            span_to = outcomes.parse_time(usage["span"]["to"]) or until
+            fallback = token_usage.copilot_usage(copilot, since=span_from, until=span_to)
+            fallback["ref"] = thread_id
+            usage = fallback
+        usages.append(usage)
+    claude = token_usage.claude_home(str(resolve_user_path(args.claude_home)) if args.claude_home else None)
+    for agent_id in args.claude_agent:
+        usages.append(token_usage.claude_agent_usage(claude, agent_id))
+    codex = token_usage.codex_home(str(resolve_user_path(args.codex_home)) if args.codex_home else None)
+    for ref in args.codex_session:
+        usages.append(token_usage.codex_session_usage(codex, ref, since))
+    for session_id in args.copilot_session:
+        usages.append(token_usage.copilot_usage(copilot, session_id=session_id))
+    if getattr(args, "copilot_window", False):
+        usages.append(token_usage.copilot_usage(copilot, since=since, until=until))
+    return token_usage.combine(usages)
 
 
 def run_outcome(args: argparse.Namespace, profile: Dict[str, Any], profile_path: Path, today: date) -> int:
@@ -1516,6 +1599,7 @@ def run_outcome(args: argparse.Namespace, profile: Dict[str, Any], profile_path:
             plan=(profile["providers"].get(provider_id) or {}).get("plan"),
             started_at=entry.get("startedAt"), spend=spend, spend_measured=note is None,
             spend_note=note, concurrent=concurrent, outcome_id=args.id,
+            tokens=collect_tokens(args, started, now),
         )
         path = outcomes.append_record(outcomes_dir, machine, record)
         outcomes.remove_pending(pending_dir, args.id)
@@ -1531,9 +1615,29 @@ def run_outcome(args: argparse.Namespace, profile: Dict[str, Any], profile_path:
             effort=text["effort"], task_class=text["task_class"], task=text["task"], verdict=args.verdict,
             notes=outcomes.clean_text(args.notes, outcomes.NOTES_MAX_CHARS), plan=plan,
             spend=spend, spend_measured=bool(spend), spend_note=None if spend else "not_reported",
+            tokens=collect_tokens(args, None, now),
         )
         path = outcomes.append_record(outcomes_dir, machine, record)
         emit_change(args, describe_record(record), {"recorded": True, "path": str(path), "record": record})
+        return 0
+
+    if command == "tokens":
+        if not wants_tokens(args):
+            raise UsageError("name at least one source: --thread, --claude-agent, --codex-session, "
+                             "--copilot-session, or --copilot-window")
+        since = None
+        if args.since:
+            since = parse_iso(args.since)
+            if since is None:
+                raise UsageError(f"--since must be an ISO 8601 timestamp: {args.since!r}")
+        combined = collect_tokens(args, since, resolve_now(args))
+        if args.format == "json":
+            print(json.dumps({"tokens": combined}, ensure_ascii=False, indent=2))
+        else:
+            print(token_usage.format_tokens(combined))
+            for item in combined["sources"]:
+                print(f"- {item['source']} {item['ref']}: {item['status']}"
+                      f"{' (' + item['note'] + ')' if item['note'] else ''}")
         return 0
 
     if command in ("list", "stats"):

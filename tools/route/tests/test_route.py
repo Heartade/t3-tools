@@ -6,11 +6,12 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
-from t3_route import cli, outcomes
+from t3_route import cli, outcomes, tokens
 
 NOW = "2026-12-25T12:00:00+09:00"
 
@@ -801,6 +802,210 @@ class OutcomeTests(RouteTestCase):
         code, _, err = self.outcome("add", "codex", "m", "--rating", "3")
         self.assertEqual(code, 1)
         self.assertIn("symlink", err)
+
+
+class TokenTests(RouteTestCase):
+    """Token counts read from T3 turns, Claude/Codex subagent logs, and Copilot's store."""
+
+    THREAD = "thread:delegated-task:command%3Amcp%3Aabc"
+    START, END = OutcomeTests.START, OutcomeTests.END
+    write_usage, outcome = OutcomeTests.write_usage, OutcomeTests.outcome
+    start, finish = OutcomeTests.start, OutcomeTests.finish
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.claude_home = self.root / "claude"
+        self.codex_home = self.root / "codex"
+        self.copilot_home = self.root / "copilot"
+
+    def homes(self) -> list:
+        return ["--claude-home", str(self.claude_home), "--codex-home", str(self.codex_home),
+                "--copilot-home", str(self.copilot_home)]
+
+    def write_t3_turns(self, turns: list) -> None:
+        """turns: (thread_id, instance, started_at, completed_at, turnTokenUsage or None)."""
+        (self.t3_home / "userdata").mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.t3_home / "userdata" / "statev2.sqlite"))
+        try:
+            conn.execute("create table orchestration_v2_projection_provider_turns (provider_turn_id text, "
+                         "thread_id text, run_attempt_id text, started_at text, completed_at text, payload_json text)")
+            conn.execute("create table orchestration_v2_projection_run_attempts (attempt_id text, "
+                         "provider_instance_id text, payload_json text)")
+            for n, (thread_id, instance, started, completed, usage) in enumerate(turns):
+                conn.execute("insert into orchestration_v2_projection_run_attempts values (?, ?, ?)",
+                             (f"attempt-{n}", instance, json.dumps({"secret": "attempt payload"})))
+                payload = {"model": "fallback-model", "prompt": "do not read", "turnTokenUsage": usage}
+                conn.execute("insert into orchestration_v2_projection_provider_turns values (?, ?, ?, ?, ?, ?)",
+                             (f"turn-{n}", thread_id, f"attempt-{n}", started, completed, json.dumps(payload)))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def turn_usage(inp: int, cached: int, written: int, out: int, *, status: str = "complete", **extra) -> dict:
+        return {"usageScope": "main_agent", "usageStatus": status, "inputTokens": inp, "cachedInputTokens": cached,
+                "cacheCreationTokens": written, "outputTokens": out, "reasoningTokens": 10,
+                "models": ["claude-sonnet-5-5"], "hasSubagents": False, **extra}
+
+    def write_copilot(self, rows: list) -> None:
+        self.copilot_home.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.copilot_home / "session-store.db"))
+        try:
+            conn.execute("create table assistant_usage_events (session_id text, model text, initiator text, "
+                         "input_tokens int, output_tokens int, cache_read_tokens int, cache_write_tokens int, "
+                         "reasoning_tokens int, total_nano_aiu int, request_multiplier real, created_at text)")
+            conn.execute("create table turns (session_id text, user_message text)")
+            conn.execute("insert into turns values ('s1', 'private prompt text')")
+            conn.executemany("insert into assistant_usage_events values (?,?,?,?,?,?,?,?,?,?,?)", rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def tokens_json(self, *argv: str) -> dict:
+        code, out, err = self.outcome("tokens", *argv, *self.homes(), "--format", "json")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["tokens"]
+
+    def test_finish_reads_t3_turns_started_after_the_outcome_start(self) -> None:
+        self.write_t3_turns([
+            (self.THREAD, "claudeAgent", "2026-12-25T02:00:00Z", "2026-12-25T02:10:00Z",
+             self.turn_usage(9999, 0, 0, 9999)),  # before start: an earlier task in a reused thread
+            (self.THREAD, "claudeAgent", "2026-12-25T03:01:00Z", "2026-12-25T03:10:00Z",
+             self.turn_usage(1000, 700, 200, 50, otherUsage={"inputTokens": 30, "outputTokens": 2})),
+            (self.THREAD, "claudeAgent", "2026-12-25T03:11:00Z", "2026-12-25T03:20:00Z",
+             self.turn_usage(2000, 1500, 100, 80)),
+            ("other-thread", "claudeAgent", "2026-12-25T03:05:00Z", "2026-12-25T03:06:00Z",
+             self.turn_usage(5, 0, 0, 5)),
+        ])
+        self.write_usage(10.0, 40.0)
+        outcome_id = self.start()
+        record = self.finish(outcome_id, "--rating", "4", "--thread", self.THREAD, *self.homes())
+        t = record["tokens"]
+        self.assertEqual(t["status"], "complete")
+        self.assertEqual((t["inputTokens"], t["cachedInputTokens"], t["cacheWriteTokens"], t["outputTokens"]),
+                         (3000, 2200, 300, 130))
+        self.assertEqual((t["calls"], t["sideInputTokens"], t["sideOutputTokens"]), (2, 30, 2))
+        self.assertEqual(t["models"], ["claude-sonnet-5-5"])
+        self.assertEqual(tokens.fresh_input(t), 500)
+        self.assertNotIn("do not read", json.dumps(record))
+
+        code, out, _ = self.outcome("stats", "--format", "json")
+        median = json.loads(out)["groups"][0]["medianTokens"]
+        self.assertEqual((median["runs"], median["totalTokens"], median["freshInputTokens"], median["outputTokens"]),
+                         (1, 3130, 500, 130))
+        code, out, _ = self.outcome("stats")
+        self.assertIn("3.13k total, 500 fresh, 130 out (n=1)", out)
+
+    def test_partial_unavailable_and_remote_threads(self) -> None:
+        self.write_t3_turns([
+            ("t-partial", "codex", "2026-12-25T03:01:00Z", "2026-12-25T03:02:00Z", self.turn_usage(100, 0, 0, 10)),
+            ("t-partial", "codex", "2026-12-25T03:03:00Z", None, None),
+            ("t-local", "acpRegistry_local_general", "2026-12-25T03:01:00Z", "2026-12-25T03:02:00Z",
+             {"usageStatus": "unavailable"}),
+        ])
+        partial = self.tokens_json("--thread", "t-partial")
+        self.assertEqual((partial["status"], partial["inputTokens"]), ("partial", 100))
+        self.assertIn("still running", partial["sources"][0]["note"])
+        local = self.tokens_json("--thread", "t-local")
+        self.assertEqual((local["status"], local["inputTokens"]), ("unavailable", None))
+        remote = self.tokens_json("--thread", "made-on-another-machine")
+        self.assertEqual(remote["sources"][0]["note"], "thread_not_on_this_machine")
+        both = self.tokens_json("--thread", "t-partial", "--thread", "t-local")
+        self.assertEqual((both["status"], both["inputTokens"]), ("partial", 100))
+
+    def test_claude_subagent_transcript_counts_each_message_once(self) -> None:
+        folder = self.claude_home / "projects" / "C--proj" / "session-1" / "subagents"
+        folder.mkdir(parents=True)
+        usage = {"input_tokens": 2, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 40,
+                 "output_tokens": 7, "output_tokens_details": {"thinking_tokens": 3}}
+        lines = [
+            {"type": "user", "message": {"role": "user", "content": "secret prompt"}, "cwd": "C:/private"},
+            {"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5",
+                                              "usage": {**usage, "output_tokens": 1}}},
+            {"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "usage": usage}},
+            {"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "usage": usage}},
+        ]
+        (folder / "agent-a1b2c3.jsonl").write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+        code, _, err = self.outcome("add", "claudeAgent", "claude-haiku-5-5", "--rating", "5",
+                                    "--claude-agent", "a1b2c3", *self.homes())
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.outcome("list", "--format", "json")
+        record = json.loads(out)["records"][0]
+        t = record["tokens"]
+        self.assertEqual((t["inputTokens"], t["cachedInputTokens"], t["cacheWriteTokens"], t["outputTokens"],
+                          t["reasoningTokens"], t["calls"]), (284, 200, 80, 14, 6, 2))
+        self.assertNotIn("secret prompt", out)
+        self.assertNotIn("private", out)
+        missing = self.tokens_json("--claude-agent", "ffff00")
+        self.assertEqual(missing["sources"][0]["note"], "transcript_not_found")
+
+    def test_codex_session_by_id_or_subagent_nickname_without_account_fields(self) -> None:
+        folder = self.codex_home / "sessions" / "2026" / "12" / "25"
+        folder.mkdir(parents=True)
+        sid = "01a2-sub-0001"
+        meta = {"type": "session_meta", "payload": {
+            "id": sid, "timestamp": "2026-12-25T03:05:00Z", "thread_source": "subagent",
+            "creator_account_id": "acct-SECRET", "creator_user_id": "user-SECRET", "cwd": "C:/private",
+            "agent_nickname": "Tesla",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "01a2-parent"}}}}}
+        events = [
+            meta,
+            {"type": "turn_context", "payload": {"model": "gpt-6-luna", "effort": "medium"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 500, "cached_input_tokens": 300, "output_tokens": 20, "reasoning_output_tokens": 5}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 900, "cached_input_tokens": 700, "cache_write_input_tokens": 0,
+                "output_tokens": 40, "reasoning_output_tokens": 12}}}},
+        ]
+        (folder / f"rollout-2026-12-25T12-05-00-{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events), encoding="utf-8")
+        by_id = self.tokens_json("--codex-session", sid)
+        self.assertEqual((by_id["inputTokens"], by_id["cachedInputTokens"], by_id["outputTokens"],
+                          by_id["reasoningTokens"], by_id["models"]), (900, 700, 40, 12, ["gpt-6-luna"]))
+        by_name = self.tokens_json("--codex-session", "tesla", "--since", "2026-12-25T03:00:00Z")
+        self.assertEqual(by_name["sources"][0]["ref"], sid)
+        later = self.tokens_json("--codex-session", "Tesla", "--since", "2026-12-25T04:00:00Z")
+        self.assertEqual(later["status"], "unavailable")
+        self.assertNotIn("SECRET", json.dumps([by_id, by_name]))
+
+    def test_copilot_session_window_and_thread_fallback(self) -> None:
+        self.write_copilot([
+            ("s1", "gpt-6-luna", "user", 1000, 20, 0, 990, 5, 400_000_000, 1.0, "2026-12-25T03:05:00Z"),
+            ("s1", "gpt-6-luna", "agent", 1100, 30, 990, 100, 5, 300_000_000, 1.0, "2026-12-25T03:06:00Z"),
+            ("s2", "claude-sonnet-5.5", "user", 50, 5, 0, 45, 0, 1_000_000_000, 1.0, "2026-12-25T05:00:00Z"),
+        ])
+        one = self.tokens_json("--copilot-session", "s1")
+        self.assertEqual((one["status"], one["inputTokens"], one["calls"], one["aiu"], one["premiumRequests"]),
+                         ("complete", 2100, 2, 0.7, 1.0))
+        window = self.tokens_json("--copilot-window", "--since", "2026-12-25T03:00:00Z",
+                                  "--now", "2026-12-25T04:00:00Z")
+        self.assertEqual((window["status"], window["inputTokens"]), ("approximate", 2100))
+        self.assertIn("1 session", window["sources"][0]["note"])
+        self.write_t3_turns([("t-copilot", "acpRegistry_github_copilot", "2026-12-25T03:04:00Z",
+                              "2026-12-25T03:07:00Z", {"usageStatus": "unavailable"})])
+        via_thread = self.tokens_json("--thread", "t-copilot")
+        self.assertEqual((via_thread["status"], via_thread["inputTokens"], via_thread["sources"][0]["source"]),
+                         ("approximate", 2100, "copilot"))
+        self.assertNotIn("private prompt", json.dumps(via_thread))
+
+    def test_token_argument_errors_exit_2(self) -> None:
+        self.assertEqual(self.outcome("tokens")[0], 2)
+        self.assertEqual(self.outcome("tokens", "--thread", "bad id")[0], 2)
+        self.assertEqual(self.outcome("tokens", "--copilot-window")[0], 2)
+        self.assertEqual(self.outcome("tokens", "--thread", "x1", "--since", "yesterday")[0], 2)
+        self.assertEqual(self.outcome("add", "codex", "m", "--rating", "3", "--copilot-window")[0], 2)
+
+    def test_foreign_token_fields_are_whitelisted(self) -> None:
+        raw = {"status": "complete", "inputTokens": 10, "outputTokens": -4, "cachedInputTokens": "lots",
+               "models": ["ok-model", "bad model with spaces", 3], "token": "sk-SECRET",
+               "sources": [{"source": "t3-thread", "ref": "t1", "status": "complete", "path": "C:/x"},
+                           {"source": "elsewhere", "ref": "t2", "status": "complete"}]}
+        clean = tokens.normalize_tokens(raw)
+        self.assertEqual((clean["inputTokens"], clean["outputTokens"], clean["cachedInputTokens"]), (10, 0, None))
+        self.assertEqual(clean["models"], ["ok-model"])
+        self.assertEqual(clean["sources"], [{"source": "t3-thread", "ref": "t1", "status": "complete", "note": None}])
+        self.assertNotIn("SECRET", json.dumps(clean))
+        self.assertIsNone(tokens.normalize_tokens({"status": "great"}))
 
 
 if __name__ == "__main__":

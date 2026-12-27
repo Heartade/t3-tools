@@ -1,6 +1,6 @@
 ---
 name: agent-model-routing
-description: Choose the provider, model, and reasoning effort before delegating work to another agent — T3 Code `delegate_task`, Claude Code `Agent` subagents, Codex `spawn_agent`, Workflow `agent()` calls, or scheduled agent runs. Reads remaining subscription quota, the user's subscription plan per provider, and available models from `t3-tools route inputs`, and past outcomes (quota spent and 1-5 ratings) of earlier delegations, and asks the user when a plan is unknown or the choice is genuinely unclear. Use whenever you are about to start a subagent or child task whose provider or model the user has not fixed, when a delegated task finishes and its result should be rated and recorded, or when asked which model or provider to use.
+description: Choose the provider, model, and reasoning effort before delegating work to another agent — T3 Code `delegate_task`, Claude Code `Agent` subagents, Codex `spawn_agent`, Workflow `agent()` calls, or scheduled agent runs. Reads remaining subscription quota, the user's subscription plan per provider, and available models from `t3-tools route inputs`, and past outcomes (quota spent, token counts, and 1-5 ratings) of earlier delegations, and asks the user when a plan is unknown or the choice is genuinely unclear. Use whenever you are about to start a subagent or child task whose provider or model the user has not fixed, when a delegated task finishes and its result should be rated and recorded, or when asked which model or provider to use.
 ---
 
 # Agent Model Routing
@@ -27,7 +27,7 @@ The report gives, per provider:
 - **Plan**: `plan` (the subscription the user is on), plus optional `price` and `capacityWeight`.
 - **Quota windows**: `remainingPercent`, `resetsAt`, `elapsedPercent`, `paceSlackPercent`, `notStarted`, `earlyWindow`, `nearLimit`, `stale`.
 - **Models**: id, default flag, and effort levels. Optional user ratings: `tier` 1–5, `cost` 1–5, `quotaWindows`.
-- **Past outcomes** (`outcomes.groups`, "Past outcomes" in Markdown): per provider/model/task class, the number of runs, the average 1–5 rating, verdict counts (`too-expensive`, `adequate`, `too-weak`), and the median quota spent per window. These come from every agent on every machine that shares the outcome log.
+- **Past outcomes** (`outcomes.groups`, "Past outcomes" in Markdown): per provider/model/task class, the number of runs, the average 1–5 rating, verdict counts (`too-expensive`, `adequate`, `too-weak`), the median quota spent per window, and the median tokens per run (`medianTokens`: total, fresh input, output) where they were counted. These come from every agent on every machine that shares the outcome log.
 - **`needsUserInput`** and **`warnings`**.
 
 In T3 Code, also call `orchestrator_capabilities` (once per thread). It is the authority on which `providerInstanceId`, model ids, and option values `delegate_task` accepts. Read quota once per routing decision, and reuse it for a whole fan-out.
@@ -56,6 +56,7 @@ The plan is the one input you cannot infer. Before routing, check `needsUserInpu
 - Mostly `too-weak`, or an average rating under 3: step up a tier or an effort level.
 - Mostly `too-expensive` with ratings of 4 or more: try the next cheaper model or effort.
 - Median spend tells you what one run costs. Compare it with `remainingPercent` before a fan-out: 10 children × 4% weekly is 40%.
+- Median tokens are the child's own usage, so they are the fairer comparison between models. Fresh input and output drive cost; cached input is cheap. Tokens are not quota: convert with the spend column when both exist.
 - One or two runs are an anecdote, not a rule. Spend is an upper bound, because other use of the provider during the run counts too.
 
 **Ratings are optional.** When a model has no `rating`, place it with your own knowledge of the model family. Within a family, newer and larger is stronger (e.g. Claude: Haiku < Sonnet < Opus < Fable). For a model name you cannot place, prefer the provider's `isDefault` model. A user-set `tier`/`cost` overrides your judgment.
@@ -115,14 +116,28 @@ Record every delegation you routed, so the next agent knows how it went. This is
 ```sh
 id=$(t3-tools route outcome start <provider> <model> --effort <value> --task-class standard --task "Add retry to the HTTP client")
 # … delegate, wait, and review the child's result …
-t3-tools route outcome finish "$id" --rating 4 --verdict adequate --notes "missed one edge case"
+t3-tools route outcome finish "$id" --rating 4 --verdict adequate --notes "missed one edge case" --thread <childThreadId>
 ```
+
+Name the child on `finish` so its own token counts are recorded too (all repeatable):
+
+| Child | Flag | Notes |
+| --- | --- | --- |
+| `delegate_task` on Claude, Codex, or Antigravity | `--thread <childThreadId>` | T3's per-turn counts. Only turns started after `outcome start` count |
+| `delegate_task` on GitHub Copilot | `--thread <childThreadId>` | Falls back to Copilot's own log over the thread's time span: `approximate`, with AI units (`aiu`) and premium requests |
+| Claude Code `Agent` | `--claude-agent <agentId>` | The id the Agent result reports |
+| Codex `spawn_agent` | `--codex-session <id or nickname>` | A nickname matches subagents started since `outcome start` |
+| Local or Experimental (ACP) providers | none | They report no tokens and cost no quota; `durationMinutes` is the measure |
+
+- Counts are read on **this machine only**. A child that ran on another machine (`delegate_task` with an `environmentId`) records `thread_not_on_this_machine`; quota spend still works.
+- Check before recording with `t3-tools route outcome tokens --thread <id>` (records nothing).
+- `tokens.status` is `complete`, `partial` (some turns lacked counts, or one was still running: finish after the child is done), `approximate` (Copilot by time span), or `unavailable`.
 
 - Start just before dispatching. Finish after you have **checked the result**, not when the child says it is done. For a fan-out, record one outcome per child, or one for the batch if all children share a provider and model.
 - **Rating** is the quality of the result: 1 unusable or failed, 2 needed major rework, 3 usable with fixes, 4 minor touch-ups, 5 used as-is.
 - **Verdict** is the fit for the task: `too-expensive` if a cheaper model or effort would clearly have done, `too-weak` if it missed things a stronger model would have caught or had to be redone, otherwise `adequate`.
 - If the child never ran (dispatch failed, or the user cancelled), use `t3-tools route outcome cancel <id>`. If it ran and failed, finish it with rating 1.
-- If you forgot to start, use `t3-tools route outcome add <provider> <model> --rating N …`. Spend is then not measured, unless the child reported it (`--spent window=percent`).
+- If you forgot to start, use `t3-tools route outcome add <provider> <model> --rating N …` with the same token flags. Spend is then not measured, unless the child reported it (`--spent window=percent`); token counts still are, over the child's whole thread.
 - Write `--task` and `--notes` as one generic line: what kind of work it was. Never include secrets, names, emails, file paths, or customer data. The log may be synced between machines.
 - Child agents and scheduled runs can record too. Pass the outcome id to whoever reviews the result.
 
@@ -142,5 +157,5 @@ Quota: Claude weekly pace slack +3. Codex weekly −4 with 22% left. Antigravity
 
 - Never read raw `T3CODE_HOME/caches/*.json` (`~/.t3/caches/*.json`) or the profile file directly. Use `t3-tools route` and `t3-tools usage` (see the `t3-usage` skill).
 - The profile holds plan names, prices, and ratings only: never record account ids, emails, or tokens in it.
-- Never read or edit outcome files directly: use `t3-tools route outcome list|stats` and `inputs`. To share outcomes between machines, the user points each machine at a synced folder with `t3-tools route outcome dir <path>`.
+- Never read or edit outcome files directly, and never read T3's database, Claude or Codex transcripts, or Copilot's store yourself for token counts: use `t3-tools route outcome tokens|list|stats` and `inputs`. To share outcomes between machines, the user points each machine at a synced folder with `t3-tools route outcome dir <path>`.
 - If `warnings` says the profile review is old, ask the user once whether their plans are still current.

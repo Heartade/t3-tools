@@ -5,7 +5,7 @@ Gives agents everything they need to choose a provider, model, and effort before
 1. **Quota**: live subscription windows from the sibling [`usage`](../usage/README.md) tool (`usage show --format json`, run as a subprocess), enriched with `elapsedPercent`, `paceSlackPercent`, `minutesUntilReset`, `earlyWindow`, and `nearLimit`.
 2. **Models**: each provider's models from T3 Code's provider caches, read through a strict whitelist (model id, name, default flag, aliases, option ids and values).
 3. **Plans**: a user-maintained routing profile with the subscription plan per provider. Price, capacity weight, and per-model ratings are optional.
-4. **Past outcomes**: a shared log of finished delegations: provider, model, effort, task class, the quota each one spent, and a 1–5 rating of the result. It can be synced between machines.
+4. **Past outcomes**: a shared log of finished delegations: provider, model, effort, task class, the quota each one spent, the child's own token counts, and a 1–5 rating of the result. It can be synced between machines.
 
 Providers whose plan is unknown are listed under `needsUserInput` together with the exact command to record the answer, so an agent can ask the user once and save it.
 
@@ -34,9 +34,10 @@ t3-tools route model set codex <model-id> [--tier 1-5] [--cost 1-5] [--windows p
 t3-tools route model unset codex <model-id>
 
 t3-tools route outcome start codex <model-id> [--effort medium] [--task-class standard] [--task "one line"]   # prints an id
-t3-tools route outcome finish <id> --rating 1-5 [--verdict too-expensive|adequate|too-weak] [--notes ...]
+t3-tools route outcome finish <id> --rating 1-5 [--verdict too-expensive|adequate|too-weak] [--notes ...] [token flags]
 t3-tools route outcome cancel <id>            # the delegation never ran
-t3-tools route outcome add codex <model-id> --rating 4 [--spent secondary=3,primary=10] [...]   # no start snapshot
+t3-tools route outcome add codex <model-id> --rating 4 [--spent secondary=3,primary=10] [token flags] [...]   # no start snapshot
+t3-tools route outcome tokens [token flags] [--since <ISO time>] [--format json]   # show counts, record nothing
 t3-tools route outcome pending                # started, unfinished delegations on this machine
 t3-tools route outcome list [--provider P] [--model M] [--task-class C] [--days N] [--limit 20] [--format json]
 t3-tools route outcome stats [same filters] [--format json]
@@ -94,7 +95,33 @@ Agents record one outcome per delegation, so later routing decisions can tell wh
 - **`outcome start`** reads quota live (as `inputs` does) and stores a snapshot of the provider's windows locally under `<state dir>/route/pending/`. **`outcome finish`** reads quota again and records the change in used % for each window the model draws from (the same `quotaWindows` that `inputs` assigns). If either read isn't live, or a window resets mid-task, that spend is recorded as not measured (`spendNote`, `reset: true`). It is never guessed.
 - Spend is an **upper bound**: anything else that used the provider meanwhile is included, such as the user, the parent agent, or other children. `concurrent` counts the overlapping delegations on the same provider that this machine knows about. Providers report whole percents (Claude) or finer, so small tasks often show `0`. Medians over several runs are what count.
 - **Ratings**: `--rating` is the quality of the result (1 unusable, 2 major rework, 3 usable with fixes, 4 minor touch-ups, 5 used as-is). `--verdict` is the fit for the task: `too-expensive` (a cheaper model or effort would have done), `adequate`, or `too-weak`.
-- `inputs` adds an `outcomes` section: one row per provider/model/task class, with runs, average rating, verdict counts, median and max spend per window, and the efforts used.
+- `inputs` adds an `outcomes` section: one row per provider/model/task class, with runs, average rating, verdict counts, median and max spend per window, median tokens per run, and the efforts used.
+
+### Token counts
+
+Quota spend includes everything else that used the provider meanwhile. Token counts belong to the child alone. Name the child on `finish`, `add`, or `tokens` with any of these flags (all repeatable; sources are summed):
+
+| Flag | Source | Covers |
+| --- | --- | --- |
+| `--thread <id>` | T3 Code's per-turn counts in `T3CODE_HOME/userdata/statev2.sqlite` | `delegate_task` children on Claude, Codex, Antigravity. On `finish`, only turns started after `outcome start` count, so a reused thread's earlier work is excluded |
+| `--thread <id>` (GitHub Copilot child) | Copilot's `~/.copilot/session-store.db`, over the thread's time span | T3 gets no counts from Copilot over ACP. Every Copilot request in that span is counted: `approximate` |
+| `--claude-agent <id>` | `~/.claude/projects/*/*/subagents/agent-<id>.jsonl` (or `CLAUDE_CONFIG_DIR`) | Claude Code `Agent` subagents, each API message counted once |
+| `--codex-session <id or nickname>` | `~/.codex/sessions/**/rollout-*-<id>.jsonl` (or `CODEX_HOME`), last `token_count` event | Codex sessions, including `spawn_agent` subagents. A nickname matches subagents started since the start time |
+| `--copilot-session <id>` | Copilot's store, one session | GitHub Copilot CLI |
+| `--copilot-window` (`finish`, `tokens --since`) | Copilot's store, every request since the start | `approximate` |
+
+Local and Experimental ACP providers report no tokens (T3 records only context size and a cost of 0); `durationMinutes` is their measure.
+
+The record's `tokens` field: `status` (`complete`, `partial`, `approximate`, `unavailable`), `inputTokens` (all input, including cache reads and writes), `cachedInputTokens`, `cacheWriteTokens`, `outputTokens` (includes `reasoningTokens`), `calls`, `models[]` (as executed, e.g. `gemini-4-neon-high`), optional `sideInputTokens`/`sideOutputTokens` (Claude's background calls, not in the totals), optional `aiu` and `premiumRequests` (Copilot), and `sources[]` (`source`, `ref`, `status`, `note`). Fresh input is `inputTokens − cachedInputTokens − cacheWriteTokens`. `stats` reports `medianTokens` (`totalTokens`, `freshInputTokens`, `outputTokens`, `runs`, `approximateRuns`, optional `aiu`).
+
+Limits:
+
+- Every source is local. A child that ran on another machine records `thread_not_on_this_machine`.
+- T3's database layout is not a public interface. If a T3 update changes it, counts become `unavailable` rather than wrong.
+- Native subagents a child starts itself are counted by the child's provider, not always in T3's turn totals (`note` says when a turn used them).
+- Tokens are not quota. Providers weight models, caching, and reasoning differently.
+
+Privacy: only counts, model ids, timestamps, and ids used for matching are read. Message text, prompts, paths, account ids, and user ids are never copied, and symlinked files are refused.
 
 ### Sharing between machines
 
@@ -106,7 +133,7 @@ t3-tools route outcome dir "~/Library/Mobile Documents/com~apple~CloudDocs/t3-to
 
 Location, first match wins: `--outcomes-dir`, `T3_TOOLS_ROUTE_OUTCOMES_DIR`, the profile's `outcomesDir`, then `<state dir>/route/outcomes`. A symlinked directory or file is refused, so give the real path.
 
-Each record keeps only these fields: `id`, `recordedAt`, `machine`, `provider`, `model`, `effort`, `taskClass` (`mechanical|standard|hard|frontier`), `task` (one line, at most 200 characters), `rating`, `verdict`, `notes` (one line, at most 500 characters), `plan` (from the profile when recorded), `startedAt`, `durationMinutes`, `spend[]` (`window`, `label`, `deltaPercent`), `spendMeasured`, `spendNote`, `concurrent`. Unknown fields in other machines' files are dropped on read. Never put secrets, names, or file paths in `task` or `notes`.
+Each record keeps only these fields: `id`, `recordedAt`, `machine`, `provider`, `model`, `effort`, `taskClass` (`mechanical|standard|hard|frontier`), `task` (one line, at most 200 characters), `rating`, `verdict`, `notes` (one line, at most 500 characters), `plan` (from the profile when recorded), `startedAt`, `durationMinutes`, `spend[]` (`window`, `label`, `deltaPercent`), `spendMeasured`, `spendNote`, `concurrent`, `tokens` (see [Token counts](#token-counts)). Unknown fields in other machines' files are dropped on read. Never put secrets, names, or file paths in `task` or `notes`.
 
 ## Report fields (`inputs --format json`)
 
