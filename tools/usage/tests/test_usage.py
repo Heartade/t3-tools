@@ -99,6 +99,37 @@ class TestUsageTool(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual([p["id"] for p in providers_all], ["claudeAgent", "codex"])
 
+    def test_refreshable_providers_without_cached_quota_are_kept_for_live_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_home = Path(tmp) / ".t3"
+            caches = t3_home / "caches"
+            caches.mkdir(parents=True)
+            claude = make_provider_cache(instance_id="claudeAgent", display_name="Claude")
+            del claude["usageLimits"]  # T3 rewrote the cache before its next usage poll
+            (caches / "claudeAgent.json").write_text(json.dumps(claude), encoding="utf-8")
+            (caches / "codex.json").write_text('{"instanceId": "codex", "usageLim', encoding="utf-8")  # mid-write
+            cursor = make_provider_cache(instance_id="cursor", display_name="Cursor")
+            del cursor["usageLimits"]
+            (caches / "cursor.json").write_text(json.dumps(cursor), encoding="utf-8")
+
+            now = datetime(2026, 12, 22, 10, 30, tzinfo=cli.KST)
+            with mock.patch.object(cli, "CACHE_READ_RETRY_SECONDS", 0):
+                providers, err = cli.collect_from_cache(t3_home, now, 90.0, {}, include_disabled=False)
+            self.assertIsNone(err)
+            by_id = {p["id"]: p for p in providers}
+            self.assertEqual(sorted(by_id), ["claudeAgent", "codex"])  # cursor has no live reader
+            self.assertEqual((by_id["claudeAgent"]["label"], by_id["claudeAgent"]["windows"],
+                              by_id["claudeAgent"]["stale"], by_id["claudeAgent"]["unavailableReason"]),
+                             ("Claude", [], True, "no_cached_usage"))
+            self.assertEqual(by_id["codex"]["unavailableReason"], "cache_unreadable")
+            self.assertNotIn("secret", json.dumps(providers))
+
+            # A file rewritten between the two reads is picked up by the retry.
+            reads = iter(['{"broken', json.dumps(make_provider_cache())])
+            with mock.patch.object(cli, "CACHE_READ_RETRY_SECONDS", 0), \
+                    mock.patch.object(Path, "read_text", lambda self, encoding=None: next(reads)):
+                self.assertEqual(cli.read_cache_json(caches / "codex.json")["instanceId"], "codex")
+
     def test_default_target_date_kst_0900_cutoff(self) -> None:
         before_cutoff = datetime(2026, 12, 22, 8, 59, tzinfo=cli.KST)
         at_cutoff = datetime(2026, 12, 22, 9, 0, tzinfo=cli.KST)

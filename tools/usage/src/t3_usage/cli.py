@@ -21,6 +21,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time as time_module
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from t3_usage import refresh
@@ -439,6 +440,29 @@ def collect_from_cli(
     return providers, None
 
 
+CACHE_READ_RETRY_SECONDS = 0.25
+STUB_FIELDS = ("instanceId", "driver", "displayName", "enabled", "installed", "status")
+
+
+def read_cache_json(entry: Path) -> Any:
+    """Parse a cache file, retrying once: T3 may be rewriting it at this moment."""
+    for attempt in range(2):
+        try:
+            return json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            if attempt == 0:
+                time_module.sleep(CACHE_READ_RETRY_SECONDS)
+    return None
+
+
+def stub_provider_raw(raw: Any, stem: str, reason: str) -> Dict[str, Any]:
+    """A provider with no cached quota, kept so a live refresh can still read it."""
+    base = {key: raw[key] for key in STUB_FIELDS if isinstance(raw, dict) and key in raw}
+    base.setdefault("instanceId", stem)
+    base["usageLimits"] = {"windows": [], "unavailable": {"reason": reason}}
+    return base
+
+
 def collect_from_cache(
     t3_home: Path,
     recorded_at: datetime,
@@ -458,12 +482,18 @@ def collect_from_cache(
             continue
         if not entry.is_file() or not no_symlink(entry, caches_dir):
             continue
-        try:
-            raw = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(raw, dict) or not isinstance(raw.get("usageLimits"), dict):
-            continue
+        raw = read_cache_json(entry)
+        refreshable = entry.stem in refresh.QUERIES
+        if not isinstance(raw, dict):
+            if not refreshable:
+                continue
+            # Unreadable even after a retry: keep the provider so `--refresh` can read it live.
+            raw = stub_provider_raw(None, entry.stem, "cache_unreadable")
+        elif not isinstance(raw.get("usageLimits"), dict):
+            if not refreshable:
+                continue
+            # T3 rewrites provider caches without usage limits until its next usage poll.
+            raw = stub_provider_raw(raw, entry.stem, "no_cached_usage")
         cleaned = sanitize_provider_record(
             raw, entry.stem, recorded_at, stale_minutes, previous_checked
         )
@@ -521,7 +551,8 @@ def refresh_providers(
     providers: List[Dict[str, Any]], mode: str, t3_home: Path, recorded_at: datetime, stale_minutes: float
 ) -> None:
     """Replace cached quota in place with live numbers from each provider's CLI."""
-    targets = [p for p in providers if p["id"] in refresh.QUERIES and (mode == "all" or p["stale"])]
+    targets = [p for p in providers
+               if p["id"] in refresh.QUERIES and (mode == "all" or p["stale"] or not p["windows"])]
     if not targets:
         return
 
