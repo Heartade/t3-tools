@@ -1,5 +1,5 @@
 ["t3-tools:route"]
-description = "Agent routing inputs CLI (subcommands: inputs, setup, plan, model, outcome)"
+description = "Agent routing inputs CLI (subcommands: inputs, setup, plan, model, confirm, outcome)"
 tools = { python = "3.12" }
 quiet = true
 raw = true
@@ -37,6 +37,14 @@ quiet = true
 raw = true
 env = { PYTHONPATH = "{{ config_root }}/src" }
 run = "python -m t3_route model"
+
+["t3-tools:route:confirm"]
+description = "Which picks need the user's confirmation before delegating (check, show, set)"
+tools = { python = "3.12" }
+quiet = true
+raw = true
+env = { PYTHONPATH = "{{ config_root }}/src" }
+run = "python -m t3_route confirm"
 
 ["t3-tools:route:outcome"]
 description = "Record and read delegation outcomes: quota spent, token counts, and a 1-5 rating (start, finish, add, tokens, list, stats, dir)"

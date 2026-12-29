@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from t3_route import cli, outcomes, tokens
+from t3_route import cli, confirm, outcomes, tokens
 
 NOW = "2026-12-25T12:00:00+09:00"
 
@@ -242,7 +242,7 @@ class InputsTests(RouteTestCase):
         summary = self.inputs_json()["providers"][0]["models"]
         self.assertEqual(summary[0], {
             "id": "claudeAgent-big", "name": "Big Model", "isDefault": True,
-            "effort": "effort: low|high", "rating": None,
+            "effort": "effort: low|high", "confirm": None, "rating": None,
             "quotaWindows": ["five_hour", "seven_day"],
         })
         full = self.inputs_json("--models", "full")["providers"][0]["models"][0]
@@ -1006,6 +1006,100 @@ class TokenTests(RouteTestCase):
         self.assertEqual(clean["sources"], [{"source": "t3-thread", "ref": "t1", "status": "complete", "note": None}])
         self.assertNotIn("SECRET", json.dumps(clean))
         self.assertIsNone(tokens.normalize_tokens({"status": "great"}))
+
+
+class ConfirmTests(RouteTestCase):
+    """Picks that need the user's confirmation: flagship always, high-tier at high effort."""
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        def model(slug: str, name: str, efforts: list, default: str = None) -> dict:
+            option = {"id": "reasoningEffort", "options": [{"id": e} for e in efforts]}
+            if default:
+                option["currentValue"] = default
+            return {"slug": slug, "name": name, "capabilities": {"optionDescriptors": [option]}}
+
+        models = [
+            model("gpt-6.3-astra", "GPT-6.3-Astra", ["low", "medium", "high", "xhigh"], "medium"),
+            model("gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high", "xhigh", "ultra"], "medium"),
+            model("gpt-6-luna", "GPT-6-Luna", ["low", "medium", "high"], "high"),
+            model("gemini-pro-orchestrator", "Orchestrator (Carbon)", []),
+            model("console-model", "Console", ["high"], "high"),
+        ]
+        (self.t3_home / "caches" / "codex.json").write_text(
+            json.dumps(provider_cache("codex", "Codex", models=models)), encoding="utf-8")
+        claude = [model("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high", "max"]),
+                  model("claude-fable-5-2", "Claude Fable 5.2", ["low", "high"], "low")]
+        (self.t3_home / "caches" / "claudeAgent.json").write_text(
+            json.dumps(provider_cache("claudeAgent", "Claude", models=claude)), encoding="utf-8")
+
+    def check(self, provider: str, model: str, *extra: str) -> dict:
+        code, out, err = self.run_cli("confirm", "check", provider, model, *extra, *self.common(), "--format", "json")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_flagship_always_and_high_tier_at_high_effort(self) -> None:
+        self.assertTrue(self.check("codex", "gpt-6.3-astra", "--effort", "low")["needsConfirmation"])
+        self.assertTrue(self.check("claudeAgent", "claude-fable-5-2")["needsConfirmation"])
+        carbon = self.check("codex", "gemini-pro-orchestrator")  # matched by display name
+        self.assertEqual((carbon["needsConfirmation"], carbon["family"]), (True, "carbon"))
+        for effort in ("high", "xhigh", "ultra"):
+            self.assertTrue(self.check("codex", "gpt-6.2-sol", "--effort", effort)["needsConfirmation"], effort)
+        self.assertFalse(self.check("codex", "gpt-6.2-sol", "--effort", "medium")["needsConfirmation"])
+        self.assertFalse(self.check("codex", "gpt-6.2-sol")["needsConfirmation"])  # default medium
+        unknown = self.check("claudeAgent", "claude-opus-5-5")  # no default effort in the catalog
+        self.assertTrue(unknown["needsConfirmation"])
+        self.assertIn("unknown", unknown["reason"])
+        self.assertFalse(self.check("claudeAgent", "claude-opus-5-5", "--effort", "medium")["needsConfirmation"])
+        # other models, and words that only contain a family name, never need it
+        self.assertFalse(self.check("codex", "gpt-6-luna", "--effort", "xhigh")["needsConfirmation"])
+        self.assertFalse(self.check("codex", "console-model", "--effort", "high")["needsConfirmation"])
+        # a model missing from the catalog is still judged by its id
+        self.assertTrue(self.check("antigravity", "gemini-4-neon", "--effort", "high")["needsConfirmation"])
+        code, out, _ = self.run_cli("confirm", "check", "codex", "gpt-6.2-sol", "--effort", "high", *self.common())
+        self.assertTrue(out.startswith("ask the user first"))
+
+    def test_inputs_marks_models(self) -> None:
+        report = self.inputs_json()
+        models = {m["id"]: m for p in report["providers"] for m in p["models"]}
+        self.assertEqual(models["gpt-6.3-astra"]["confirm"], "always")
+        sol = models["gpt-6.2-sol"]
+        self.assertEqual((sol["confirm"], sol["confirmEfforts"], sol["confirmAtDefaultEffort"], sol["defaultEffort"]),
+                         ("high-effort", ["high", "xhigh", "ultra"], False, "medium"))
+        self.assertTrue(models["claude-opus-5-5"]["confirmAtDefaultEffort"])
+        self.assertIsNone(models["gpt-6-luna"]["confirm"])
+        self.assertEqual(report["confirmation"]["policy"], confirm.default_policy())
+        code, out, _ = self.run_cli("inputs", *self.common(), "--usage-json", str(self.usage_path), "--now", NOW)
+        self.assertIn("`gpt-6.3-astra` ⚠", out)
+        self.assertIn("`gpt-6.2-sol` ⚠high", out)
+        self.assertIn("`claude-opus-5-5` ⚠high (default effort unknown)", out)
+
+    def test_policy_set_show_and_reset(self) -> None:
+        code, out, err = self.run_cli("confirm", "set", "--always", "Fable", "--high-effort", "none",
+                                      "--efforts", "xhigh,max", *self.common(), "--format", "json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["policy"], {"always": ["fable"], "highEffort": [], "efforts": ["xhigh", "max"]})
+        saved = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["confirmation"]["always"], ["fable"])
+        self.assertFalse(self.check("codex", "gpt-6.3-astra")["needsConfirmation"])
+        self.assertFalse(self.check("codex", "gpt-6.2-sol", "--effort", "xhigh")["needsConfirmation"])
+        for key in ("--always", "--high-effort", "--efforts"):
+            self.run_cli("confirm", "set", key, "-", *self.common())
+        self.assertNotIn("confirmation", json.loads(self.profile_path.read_text(encoding="utf-8")))
+        code, out, _ = self.run_cli("confirm", "show", *self.common())
+        self.assertIn("Always ask: carbon, astra, fable", out)
+        self.assertEqual(self.run_cli("confirm", "set", *self.common())[0], 2)
+        self.assertEqual(self.run_cli("confirm", "set", "--always", "bad word!", *self.common())[0], 2)
+
+    def test_invalid_policy_in_profile_falls_back_to_default(self) -> None:
+        self.profile_path.parent.mkdir(parents=True, exist_ok=True)
+        self.profile_path.write_text(json.dumps({"schemaVersion": 1, "confirmation": {"always": "fable"}}),
+                                     encoding="utf-8")
+        code, out, err = self.run_cli("confirm", "show", *self.common(), "--format", "json")
+        self.assertEqual(code, 0)
+        self.assertIn("confirmation.always", err)
+        self.assertEqual(json.loads(out)["policy"], confirm.default_policy())
 
 
 if __name__ == "__main__":
