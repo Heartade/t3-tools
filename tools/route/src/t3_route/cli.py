@@ -16,6 +16,9 @@ Merges three sources into one report an agent can read in a single call:
    rating for past delegations per provider/model, from every machine that writes to
    the same outcome directory.
 
+5. A confirmation policy (``route confirm``): picks the user must approve before a
+   delegation (by default flagship models, and high-tier models at high effort or above).
+
 Every profile field is optional. When a provider's plan is unknown the report
 lists it under ``needsUserInput`` so the agent can ask the user and record the
 answer with ``t3-tools route plan set``.
@@ -36,6 +39,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from t3_route import confirm as confirm_policy
 from t3_route import outcomes
 from t3_route import tokens as token_usage
 from t3_route.outcomes import is_symlinked
@@ -209,7 +213,8 @@ def clean_windows(value: Any) -> Optional[List[str]]:
 
 
 def empty_profile() -> Dict[str, Any]:
-    return {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": None, "outcomesDir": None, "providers": {}}
+    return {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": None, "outcomesDir": None,
+            "confirmation": confirm_policy.default_policy(), "providers": {}}
 
 
 def normalize_profile(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
@@ -228,6 +233,8 @@ def normalize_profile(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
             warnings.append(f"profile reviewedAt is not YYYY-MM-DD: {reviewed!r}")
 
     profile["outcomesDir"] = clean_str(raw.get("outcomesDir"))
+    profile["confirmation"], policy_warnings = confirm_policy.normalize_policy(raw.get("confirmation"))
+    warnings.extend(policy_warnings)
 
     providers = raw.get("providers")
     if providers is None:
@@ -307,6 +314,9 @@ def serialize_profile(profile: Dict[str, Any], today: date) -> Dict[str, Any]:
     out: Dict[str, Any] = {"schemaVersion": PROFILE_SCHEMA_VERSION, "reviewedAt": today.isoformat()}
     if profile.get("outcomesDir"):
         out["outcomesDir"] = profile["outcomesDir"]
+    policy = confirm_policy.serialize_policy(profile.get("confirmation") or confirm_policy.default_policy())
+    if policy:
+        out["confirmation"] = policy
     out["providers"] = providers
     return out
 
@@ -580,6 +590,27 @@ def sanitize_model(raw: Any) -> Optional[Dict[str, Any]]:
     return model
 
 
+def effort_option(model: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    for option in model.get("options") or []:
+        if option["id"] in EFFORT_OPTION_IDS and option["values"]:
+            return option
+    return None
+
+
+def confirmation_fields(policy: Dict[str, List[str]], model: Dict[str, Any]) -> Dict[str, Any]:
+    """`confirm` ('always' | 'high-effort' | None), the efforts that need it, and the default's status."""
+    option = effort_option(model) or {}
+    default = option.get("default") if isinstance(option.get("default"), str) else None
+    result = confirm_policy.check(policy, model["id"], name=model.get("name"), default_effort=default)
+    fields: Dict[str, Any] = {"confirm": result["rule"]}
+    if result["rule"] == "high-effort":
+        fields["confirmEfforts"] = confirm_policy.triggering_efforts(policy, option.get("values") or [])
+    if result["rule"]:
+        fields["confirmAtDefaultEffort"] = result["needsConfirmation"]
+        fields["defaultEffort"] = default
+    return fields
+
+
 def summarize_model(model: Dict[str, Any]) -> Dict[str, Any]:
     """Compact model view: id, name, default flag, and effort levels only."""
     out: Dict[str, Any] = {"id": model["id"], "name": model["name"], "isDefault": model["isDefault"]}
@@ -687,6 +718,7 @@ def build_report(
         models: List[Dict[str, Any]] = []
         for model in (cat or {}).get("models", []) if models_detail != "none" else []:
             item = dict(model) if models_detail == "full" else summarize_model(model)
+            item.update(confirmation_fields(profile["confirmation"], model))
             rating = ratings.get(model["id"])
             item["rating"] = (compact(rating) or None) if rating else None
             models.append(item)
@@ -766,6 +798,12 @@ def build_report(
             "sessionFloorPercent": SESSION_FLOOR_PERCENT,
             "longWindowFloorPercent": LONG_WINDOW_FLOOR_PERCENT,
         },
+        "confirmation": {
+            "policy": profile["confirmation"],
+            "rule": "Ask the user before delegating to a model whose `confirm` is 'always', or 'high-effort' "
+                    "at one of its `confirmEfforts` (or at its default effort when `confirmAtDefaultEffort`). "
+                    "Check a pick with `t3-tools route confirm check <provider> <model> --effort <value>`.",
+        },
         "providers": providers,
         "outcomes": {
             **(outcome_info or {}),
@@ -817,6 +855,8 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             )
         lines.append("")
     lines.append("## Models")
+    lines.append("⚠ ask the user first; ⚠high: ask at high effort or above "
+                 "(`t3-tools route confirm check <provider> <model> --effort <value>`)")
     for p in report["providers"]:
         if not p["models"]:
             continue
@@ -833,6 +873,12 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
             bits = [f"{k} {rating[k]}" for k in ("tier", "cost") if rating.get(k) is not None]
             if bits:
                 text += f" [{', '.join(bits)}]"
+            if m.get("confirm") == "always":
+                text += " ⚠"
+            elif m.get("confirm") == "high-effort":
+                text += " ⚠high"
+                if m.get("confirmAtDefaultEffort"):
+                    text += f" (default {m['defaultEffort']})" if m.get("defaultEffort") else " (default effort unknown)"
             extra = [scoped[i] for i in m.get("quotaWindows") or [] if i in scoped]
             if extra:
                 text += f" (also limited by {', '.join(extra)})"
@@ -1181,6 +1227,27 @@ def build_parser() -> argparse.ArgumentParser:
     model_unset.add_argument("model")
     model_unset.add_argument("--format", choices=("text", "json"), default="text")
 
+    confirm_parser = sub.add_parser("confirm", help="Which picks need the user's confirmation before delegating")
+    add_common_arguments(confirm_parser, suppress_defaults=True)
+    confirm_sub = confirm_parser.add_subparsers(dest="confirm_command", required=True)
+    confirm_show = confirm_sub.add_parser("show", help="Show the confirmation policy")
+    add_common_arguments(confirm_show, suppress_defaults=True)
+    confirm_show.add_argument("--format", choices=("text", "json"), default="text")
+    confirm_set = confirm_sub.add_parser(
+        "set", help=f"Change the policy: comma-separated words, 'none' for an empty list, '{CLEAR}' for the default")
+    add_common_arguments(confirm_set, suppress_defaults=True)
+    confirm_set.add_argument("--always", help="Model families that always need confirmation (default: carbon,astra,fable)")
+    confirm_set.add_argument("--high-effort", help="Families that need it at high effort or above (default: neon,sol,opus)")
+    confirm_set.add_argument("--efforts", help="Effort values that count as high or above "
+                                               "(default: high,xhigh,max,ultra,ultrathink,persistent)")
+    confirm_set.add_argument("--format", choices=("text", "json"), default="text")
+    confirm_check = confirm_sub.add_parser("check", help="Does this provider/model/effort need the user's confirmation?")
+    add_common_arguments(confirm_check, suppress_defaults=True)
+    confirm_check.add_argument("provider", help="providerInstanceId")
+    confirm_check.add_argument("model", help="Model id")
+    confirm_check.add_argument("--effort", help="Effort option value; omitted = the model's default effort")
+    confirm_check.add_argument("--format", choices=("text", "json"), default="text")
+
     outcome = sub.add_parser("outcome", help="Record and read delegation outcomes (quota spent, 1-5 rating)")
     add_common_arguments(outcome, suppress_defaults=True)
     outcome_sub = outcome.add_subparsers(dest="outcome_command", required=True)
@@ -1390,7 +1457,67 @@ def run_command(args: argparse.Namespace) -> int:
     if args.command == "outcome":
         return run_outcome(args, profile, profile_path, today)
 
+    if args.command == "confirm":
+        return run_confirm(args, profile, profile_path, today)
+
     return 2
+
+
+def parse_words_arg(value: str, key: str) -> List[str]:
+    if value.strip() == CLEAR:
+        return list(confirm_policy.DEFAULT_POLICY[key])
+    if value.strip().lower() == "none":
+        return []
+    words = confirm_policy.clean_words([part for part in value.split(",") if part.strip()])
+    if words is None:
+        raise UsageError(f"expected comma-separated plain words, 'none', or '{CLEAR}': {value!r}")
+    return words
+
+
+def describe_policy(policy: Dict[str, List[str]]) -> str:
+    def join(values: List[str]) -> str:
+        return ", ".join(values) or "none"
+    return (f"Always ask: {join(policy['always'])}\n"
+            f"Ask at high effort or above: {join(policy['highEffort'])}\n"
+            f"Efforts that count as high or above: {join(policy['efforts'])}")
+
+
+def run_confirm(args: argparse.Namespace, profile: Dict[str, Any], profile_path: Path, today: date) -> int:
+    policy = profile["confirmation"]
+    if args.confirm_command == "show":
+        emit_change(args, describe_policy(policy),
+                    {"policy": policy, "default": confirm_policy.default_policy(), "path": str(profile_path)})
+        return 0
+    if args.confirm_command == "set":
+        updates = {"always": args.always, "highEffort": args.high_effort, "efforts": args.efforts}
+        if all(value is None for value in updates.values()):
+            raise UsageError("nothing to set; pass --always, --high-effort, or --efforts")
+        for key, value in updates.items():
+            if value is not None:
+                policy[key] = parse_words_arg(value, key)
+        save_profile(profile_path, profile, today)
+        emit_change(args, f"Updated the confirmation policy in {profile_path}\n{describe_policy(policy)}",
+                    {"updated": True, "path": str(profile_path), "policy": policy})
+        return 0
+    # check
+    catalog, _ = collect_model_catalog(resolve_t3_home(args.t3_home))
+    model = next((m for m in (catalog.get(args.provider) or {}).get("models", []) if m["id"] == args.model), None)
+    option = effort_option(model) if model else None
+    default = option.get("default") if option and isinstance(option.get("default"), str) else None
+    if args.effort and option and args.effort not in [str(v) for v in option["values"]]:
+        print(f"warning: {args.model} does not list effort {args.effort!r} "
+              f"(it offers {', '.join(str(v) for v in option['values'])})", file=sys.stderr)
+    result = confirm_policy.check(policy, args.model, name=(model or {}).get("name"), effort=args.effort,
+                           default_effort=default)
+    result["provider"] = args.provider
+    result["modelKnown"] = model is not None
+    if args.format == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result["needsConfirmation"]:
+        print(f"ask the user first: {result['reason']}")
+    else:
+        print("no confirmation needed")
+    return 0
 
 
 # ---------------------------------------------------------------------------

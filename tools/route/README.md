@@ -5,7 +5,8 @@ Gives agents everything they need to choose a provider, model, and effort before
 1. **Quota**: live subscription windows from the sibling [`usage`](../usage/README.md) tool (`usage show --format json`, run as a subprocess), enriched with `elapsedPercent`, `paceSlackPercent`, `minutesUntilReset`, `earlyWindow`, and `nearLimit`.
 2. **Models**: each provider's models from T3 Code's provider caches, read through a strict whitelist (model id, name, default flag, aliases, option ids and values).
 3. **Plans**: a user-maintained routing profile with the subscription plan per provider. Price, capacity weight, and per-model ratings are optional.
-4. **Past outcomes**: a shared log of finished delegations: provider, model, effort, task class, the quota each one spent, the child's own token counts, and a 1–5 rating of the result. It can be synced between machines.
+4. **Confirmation policy**: which picks the user must approve before a delegation. By default, flagship models (Carbon, Astra, Fable) always need approval, and high-tier models (Neon, Sol, Opus) need it at high effort or above.
+5. **Past outcomes**: a shared log of finished delegations: provider, model, effort, task class, the quota each one spent, the child's own token counts, and a 1–5 rating of the result. It can be synced between machines.
 
 Providers whose plan is unknown are listed under `needsUserInput` together with the exact command to record the answer, so an agent can ask the user once and save it.
 
@@ -32,6 +33,11 @@ t3-tools route plan unset claudeAgent
 
 t3-tools route model set codex <model-id> [--tier 1-5] [--cost 1-5] [--windows primary,secondary] [--notes ...]
 t3-tools route model unset codex <model-id>
+
+t3-tools route confirm check codex gpt-6.2-sol --effort high   # "ask the user first: …" or "no confirmation needed"
+t3-tools route confirm show [--format json]
+t3-tools route confirm set --always carbon,astra,fable --high-effort neon,sol,opus --efforts high,xhigh,max,ultra,ultrathink,persistent
+t3-tools route confirm set --high-effort none    # 'none' empties a list, '-' restores its default
 
 t3-tools route outcome start codex <model-id> [--effort medium] [--task-class standard] [--task "one line"]   # prints an id
 t3-tools route outcome finish <id> --rating 1-5 [--verdict too-expensive|adequate|too-weak] [--notes ...] [token flags]
@@ -86,7 +92,23 @@ Every field is optional. Missing or invalid values are reported in `warnings` an
 | `capacityWeight` | Positive number: capacity relative to your other plans. Agents estimate it from plan names when unset |
 | `models.<id>.tier` / `cost` | Integers 1–5: capability and relative quota burn. Agents use their own knowledge when unset |
 | `models.<id>.quotaWindows` | Window ids from `usage show` that this model draws from |
+| `confirmation` | The confirmation policy, saved only where it differs from the default (see below) |
 | `reviewedAt` | Set on every save. `inputs` warns after 60 days |
+
+### Confirmation policy
+
+Agents must ask the user before delegating to these picks:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `always` | `carbon`, `astra`, `fable` | Flagship families: confirm at any effort |
+| `highEffort` | `neon`, `sol`, `opus` | High-tier families: confirm at an effort in `efforts` |
+| `efforts` | `high`, `xhigh`, `max`, `ultra`, `ultrathink`, `persistent` | Effort values that count as high or above |
+
+- **Matching:** a family matches a whole word in the model id or display name, case ignored. `sol` matches `gpt-6.2-sol` but not `console`, and `carbon` matches `Orchestrator (Carbon)`.
+- **No effort given:** the model's default effort from T3's catalog counts. If the catalog has no default (Claude models), a high-tier family needs confirmation.
+- **In `inputs`:** each model carries `confirm` (`always`, `high-effort` or `null`), `confirmEfforts` (its effort values that trigger it), `confirmAtDefaultEffort` and `defaultEffort`. Markdown marks these ⚠ and ⚠high.
+- **`confirm check`** gives the answer for one pick, with `needsConfirmation`, `rule`, `family` and `reason` in JSON. It always exits `0`.
 
 ## Outcome log
 
@@ -137,7 +159,8 @@ Each record keeps only these fields: `id`, `recordedAt`, `machine`, `provider`, 
 
 ## Report fields (`inputs --format json`)
 
-- `providers[]`: `id`, `label`, `status`, `subscriptionMetered` (has quota windows), `plan`, `planKnown`, `quota` (`minRemainingPercent`, `minLongWindowPaceSlackPercent`, `nearLimitWindows`, `windows[]`, `stale`, `ageMinutes`, `resetCredits`), `models[]` (with `rating`, or `null`).
+- `providers[]`: `id`, `label`, `status`, `subscriptionMetered` (has quota windows), `plan`, `planKnown`, `quota` (`minRemainingPercent`, `minLongWindowPaceSlackPercent`, `nearLimitWindows`, `windows[]`, `stale`, `ageMinutes`, `resetCredits`), `models[]` (with `rating`, or `null`, and the `confirm` fields).
+- `confirmation`: `policy` and a one-line `rule` (see [Confirmation policy](#confirmation-policy)).
 - `outcomes`: `dir`, `dirSource`, `records`, `groups[]` (see [Outcome log](#outcome-log)).
 - `needsUserInput[]`: `kind: plan_unknown`, `priority` (`required` for providers with quota windows), `question`, `recordWith`.
 - `warnings[]`: stale quota, quota or catalog unavailable, invalid profile values, old profile review.
