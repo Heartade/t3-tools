@@ -9,7 +9,7 @@ Personal monorepo of CLI tools (`tools/`) and Agent Skills (`skills/`) orchestra
 | Toolset | Description | `mise` tasks | Docs |
 | --- | --- | --- | --- |
 | `usage` | Track T3 Code subscription usage limits (hourly local JSONL logs + daily Markdown/JSON summaries) | `t3-tools:usage`, `t3-tools:usage:show`, `t3-tools:usage:record`, `t3-tools:usage:summary`, `t3-tools:usage:test` | [tools/usage/README.md](tools/usage/README.md) |
-| `route` | Routing inputs for delegating agent work: quota with pace, subscription plans per provider, available models, a shared log of past delegation outcomes (quota spent, 1–5 ratings); interactive plan setup | `t3-tools:route`, `t3-tools:route:inputs`, `t3-tools:route:setup`, `t3-tools:route:plan`, `t3-tools:route:model`, `t3-tools:route:outcome`, `t3-tools:route:test` | [tools/route/README.md](tools/route/README.md) |
+| `route` | Routing inputs for delegating agent work: quota with pace, subscription plans per provider, available models, a shared log of past delegation outcomes (quota spent, token counts, 1–5 ratings); interactive plan setup | `t3-tools:route`, `t3-tools:route:inputs`, `t3-tools:route:setup`, `t3-tools:route:plan`, `t3-tools:route:model`, `t3-tools:route:outcome`, `t3-tools:route:test` | [tools/route/README.md](tools/route/README.md) |
 
 ### Skills
 
@@ -65,7 +65,7 @@ t3-tools usage summary --hourly
 t3-tools usage summary --date 2026-12-22 --format json
 t3-tools route inputs
 t3-tools route setup        # interactive plan setup (needs a terminal)
-t3-tools route outcome stats   # past delegations: rating and quota spent per provider/model
+t3-tools route outcome stats   # past delegations: rating, quota spent, and tokens per provider/model
 t3-tools validate
 ```
 

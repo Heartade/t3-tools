@@ -39,7 +39,7 @@ env = { PYTHONPATH = "{{ config_root }}/src" }
 run = "python -m t3_route model"
 
 ["t3-tools:route:outcome"]
-description = "Record and read delegation outcomes: quota spent and a 1-5 rating (start, finish, add, list, stats, dir)"
+description = "Record and read delegation outcomes: quota spent, token counts, and a 1-5 rating (start, finish, add, tokens, list, stats, dir)"
 tools = { python = "3.12" }
 quiet = true
 raw = true

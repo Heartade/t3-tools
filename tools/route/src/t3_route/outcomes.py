@@ -9,6 +9,8 @@ Spend is measured as the change in each quota window's used % between ``outcome
 start`` and ``outcome finish``. Anything else that used the same provider meanwhile
 (the user, the parent agent, other children) is included, so treat it as an upper
 bound; ``concurrent`` counts the overlapping delegations this machine knows about.
+Token counts (``tokens``, see ``t3_route.tokens``) belong to the child alone and are
+the better measure when they are available.
 
 Records hold whitelisted fields only. Free text (``task``, ``notes``) is collapsed to
 one line and truncated.
@@ -255,6 +257,7 @@ def build_record(
     spend_note: Optional[str] = None,
     concurrent: Optional[int] = None,
     outcome_id: Optional[str] = None,
+    tokens: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     record: Dict[str, Any] = {
         "schemaVersion": OUTCOME_SCHEMA_VERSION,
@@ -276,6 +279,7 @@ def build_record(
         "spendMeasured": spend_measured,
         "spendNote": spend_note,
         "concurrent": concurrent,
+        "tokens": tokens,
     }
     started = parse_time(started_at)
     if started is not None:
@@ -285,6 +289,8 @@ def build_record(
 
 def normalize_record(raw: Any) -> Optional[Dict[str, Any]]:
     """Whitelist and validate a record read from any machine's file. None if unusable."""
+    from t3_route.tokens import normalize_tokens  # tokens imports this module
+
     if not isinstance(raw, dict) or raw.get("schemaVersion") != OUTCOME_SCHEMA_VERSION:
         return None
     outcome_id = raw.get("id")
@@ -332,6 +338,7 @@ def normalize_record(raw: Any) -> Optional[Dict[str, Any]]:
         "spendMeasured": raw.get("spendMeasured") is True,
         "spendNote": clean_token(raw.get("spendNote")),
         "concurrent": concurrent if isinstance(concurrent, int) and not isinstance(concurrent, bool) and concurrent >= 0 else None,
+        "tokens": normalize_tokens(raw.get("tokens")),
     }
 
 
@@ -429,6 +436,8 @@ def overlapping(records: List[Dict[str, Any]], provider: str, start: Optional[da
 
 def summarize(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """One row per provider/model/task class, most recently used first."""
+    from t3_route.tokens import fresh_input, total_tokens
+
     groups: Dict[Tuple[str, str, Optional[str]], List[Dict[str, Any]]] = {}
     for record in records:
         groups.setdefault((record["provider"], record["model"], record["taskClass"]), []).append(record)
@@ -454,6 +463,20 @@ def summarize(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             }
             for window_id, slot in windows.items()
         ]
+        counted = [r["tokens"] for r in members
+                   if r.get("tokens") and r["tokens"]["status"] != "unavailable" and total_tokens(r["tokens"]) is not None]
+        median_tokens = None
+        if counted:
+            median_tokens = {
+                "runs": len(counted),
+                "totalTokens": int(statistics.median(total_tokens(t) for t in counted)),
+                "freshInputTokens": int(statistics.median(fresh_input(t) or 0 for t in counted)),
+                "outputTokens": int(statistics.median(t["outputTokens"] for t in counted)),
+                "approximateRuns": sum(1 for t in counted if t["status"] == "approximate"),
+            }
+            aiu = [t["aiu"] for t in counted if t.get("aiu") is not None]
+            if aiu:
+                median_tokens["aiu"] = round(statistics.median(aiu), 4)
         efforts = sorted({r["effort"] for r in members if r["effort"]})
         last = max(members, key=lambda r: parse_time(r["recordedAt"]) or datetime.min)
         rows.append(
@@ -466,6 +489,7 @@ def summarize(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "verdicts": {k: v for k, v in verdicts.items() if v},
                 "efforts": efforts,
                 "medianSpend": spend,
+                "medianTokens": median_tokens,
                 "plans": sorted({r["plan"] for r in members if r["plan"]}),
                 "lastRecordedAt": last["recordedAt"],
                 "lastNotes": last["notes"],
@@ -484,6 +508,18 @@ def format_spend(spend: List[Dict[str, Any]], key: str = "medianPercent") -> str
         else:
             parts.append(f"{item.get('label') or item['window']} {value:g}%")
     return ", ".join(parts) or "—"
+
+
+def format_median_tokens(median: Optional[Dict[str, Any]]) -> str:
+    from t3_route.tokens import human
+
+    if not median:
+        return "—"
+    text = (f"{human(median['totalTokens'])} total, {human(median['freshInputTokens'])} fresh, "
+            f"{human(median['outputTokens'])} out")
+    if median.get("aiu") is not None:
+        text += f", {median['aiu']:g} AIU"
+    return text + f" (n={median['runs']})"
 
 
 def format_verdicts(verdicts: Dict[str, int]) -> str:
