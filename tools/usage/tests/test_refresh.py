@@ -121,9 +121,16 @@ class TestRefreshProviders(unittest.TestCase):
         self.assertNotIn("refreshed", providers[1])
 
         fresh = [stale_provider("codex", stale=False)]
+        fresh[0]["windows"] = [{"id": "primary", "usedPercent": 5.0}]
         self.run_refresh(fresh, "stale", lambda home, now: self.fail("queried a fresh provider"))
         self.run_refresh(fresh, "all", lambda home, now: [{"id": "primary", "usedPercent": 1}])
         self.assertTrue(fresh[0]["refreshed"])
+
+    def test_stale_mode_also_refreshes_a_fresh_provider_with_no_windows(self) -> None:
+        empty = [stale_provider("codex", stale=False)]
+        self.run_refresh(empty, "stale", lambda home, now: [{"id": "primary", "usedPercent": 4}])
+        self.assertTrue(empty[0]["refreshed"])
+        self.assertEqual(empty[0]["windows"][0]["usedPercent"], 4.0)
 
     def test_failure_keeps_stale_data(self) -> None:
         def fail(home, now):
